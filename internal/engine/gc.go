@@ -7,31 +7,23 @@ import (
 	"path/filepath"
 	"regexp"
 	"time"
-
-	"github.com/jakekinchen/moleculens-server/internal/store"
 )
 
 var hashName = regexp.MustCompile(`^[0-9a-f]{64}$`)
 var tokenName = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
+// GCStore abstracts the durable authority lookups required by CollectOrphans.
+type GCStore interface {
+	HeldAttempts(ctx context.Context) (map[string]bool, error)
+	IsAttemptHeld(ctx context.Context, key, token string) (bool, error)
+}
+
 // CollectOrphans retains every completed result, every currently owned attempt,
 // and ambiguous publications. It only removes retired, unreferenced attempts
 // after 24h (well beyond the maximum 2h process deadline), up to 100 per run.
-func CollectOrphans(ctx context.Context, s *store.Store, root string, apply bool) ([]string, error) {
-	rows, e := s.Pool.Query(ctx, `SELECT cache_key,token FROM moleculens_v2.jobs WHERE token IS NOT NULL AND state IN ('pending','running','done')`)
+func CollectOrphans(ctx context.Context, s GCStore, root string, apply bool) ([]string, error) {
+	held, e := s.HeldAttempts(ctx)
 	if e != nil {
-		return nil, e
-	}
-	defer rows.Close()
-	held := map[string]bool{}
-	for rows.Next() {
-		var key, token string
-		if e = rows.Scan(&key, &token); e != nil {
-			return nil, e
-		}
-		held[key+"/"+token] = true
-	}
-	if e = rows.Err(); e != nil {
 		return nil, e
 	}
 	entries, e := os.ReadDir(root)
@@ -43,7 +35,8 @@ func CollectOrphans(ctx context.Context, s *store.Store, root string, apply bool
 		if !key.IsDir() || !hashName.MatchString(key.Name()) {
 			continue
 		}
-		attempts, e := os.ReadDir(filepath.Join(root, key.Name()))
+		keyDir := filepath.Join(root, key.Name())
+		attempts, e := os.ReadDir(keyDir)
 		if e != nil {
 			return candidates, e
 		}
@@ -70,12 +63,11 @@ func CollectOrphans(ctx context.Context, s *store.Store, root string, apply bool
 			}
 			candidates = append(candidates, rel)
 			if apply { // Recheck authority immediately before deletion; ambiguity aborts.
-				var n int
-				e = s.Pool.QueryRow(ctx, `SELECT count(*) FROM moleculens_v2.jobs WHERE cache_key=$1 AND token=$2 AND state IN ('pending','running','done')`, key.Name(), attempt.Name()).Scan(&n)
+				stillHeld, e := s.IsAttemptHeld(ctx, key.Name(), attempt.Name())
 				if e != nil {
 					return candidates, e
 				}
-				if n > 0 {
+				if stillHeld {
 					return candidates, fmt.Errorf("attempt acquired a reference; aborting collection")
 				}
 				if e = os.RemoveAll(path); e != nil {
@@ -85,6 +77,10 @@ func CollectOrphans(ctx context.Context, s *store.Store, root string, apply bool
 			if len(candidates) >= 100 {
 				return candidates, nil
 			}
+		}
+		if apply {
+			// Best-effort removal of now-empty key directory; os.Remove only removes empty dirs.
+			_ = os.Remove(keyDir)
 		}
 	}
 	return candidates, nil

@@ -153,3 +153,168 @@ func TestAttemptScratchDoesNotExpandPublicationBudget(t *testing.T) {
 		t.Fatalf("published artifacts must retain their smaller budget: %v", err)
 	}
 }
+
+func TestWalkDirIgnoresTransientScratchUnlink(t *testing.T) {
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 unavailable")
+	}
+	src := t.TempDir()
+	pkg := filepath.Join(src, "moleculens", "adapter")
+	if err := os.MkdirAll(pkg, 0700); err != nil {
+		t.Fatal(err)
+	}
+	// Rapidly create and unlink files in scratch/ across multiple 500ms WalkDir ticks.
+	script := `import os, pathlib, time
+scratch = pathlib.Path('scratch')
+scratch.mkdir(exist_ok=True)
+end = time.monotonic() + 1.4
+i = 0
+while time.monotonic() < end:
+    p = scratch / f'tmp_{i}.dat'
+    p.write_bytes(b'x' * 64)
+    p.unlink()
+    i += 1
+`
+	if err := os.WriteFile(filepath.Join(pkg, "__main__.py"), []byte(script), 0600); err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	r := Runner{Python: python, PythonPath: src, Root: root, Path: os.Getenv("PATH"), Build: "test"}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := r.command(ctx, root); err != nil {
+		t.Fatalf("transient scratch unlink killed healthy adapter: %v", err)
+	}
+}
+
+func TestFailedAttemptReclaimsScratchImmediately(t *testing.T) {
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 unavailable")
+	}
+	src := t.TempDir()
+	pkg := filepath.Join(src, "moleculens", "adapter")
+	if err := os.MkdirAll(pkg, 0700); err != nil {
+		t.Fatal(err)
+	}
+	script := `import pathlib, sys
+scratch = pathlib.Path('scratch')
+scratch.mkdir(exist_ok=True)
+(scratch / 'big.tmp').write_bytes(b'0' * 4096)
+sys.exit(2)
+`
+	if err := os.WriteFile(filepath.Join(pkg, "__main__.py"), []byte(script), 0600); err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	r := Runner{Python: python, PythonPath: src, Root: root, Path: os.Getenv("PATH"), Build: "test", Timeout: 5 * time.Second}
+	req := &contract.Request{Protocol: 1, Kind: "orbital", Key: strings.Repeat("a", 64), Compatibility: "psi4-2", InputSHA256: "in"}
+	token := strings.Repeat("1", 32)
+	_, err = r.Execute(context.Background(), req, token)
+	if err == nil {
+		t.Fatal("expected failure")
+	}
+	dir := filepath.Join(root, req.Key, token)
+	if _, statErr := os.Stat(filepath.Join(dir, "scratch")); !os.IsNotExist(statErr) {
+		t.Fatalf("failed attempt left scratch behind: %v", statErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(dir, "request.json")); statErr != nil {
+		t.Fatalf("request.json should be retained for forensics: %v", statErr)
+	}
+}
+
+func TestWarmSessionReusesProcessAndRecoversFromTimeout(t *testing.T) {
+	if err := validateWarmKinds(nil); err == nil {
+		t.Fatal("empty kinds accepted for warm mode")
+	}
+	if err := validateWarmKinds([]string{"orbital"}); err == nil {
+		t.Fatal("orbital kind accepted for warm mode")
+	}
+	if err := validateWarmKinds([]string{"conformer", "nomenclature"}); err != nil {
+		t.Fatalf("short kinds rejected for warm mode: %v", err)
+	}
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 unavailable")
+	}
+	src := t.TempDir()
+	pkg := filepath.Join(src, "moleculens", "adapter")
+	if err := os.MkdirAll(pkg, 0700); err != nil {
+		t.Fatal(err)
+	}
+	script := `import hashlib, json, os, pathlib, sys, time
+assert 'DATABASE_URL' not in os.environ
+proto_fd = os.dup(1)
+os.dup2(2, 1)
+sys.stdout = sys.stderr
+out = os.fdopen(proto_fd, 'w', buffering=1)
+for raw in sys.stdin:
+    job = json.loads(raw)
+    req = json.loads(pathlib.Path(job['request']).read_text())
+    if req['input'] == 'hang':
+        time.sleep(60)
+    prov = json.loads(pathlib.Path(job['provenance']).read_text())
+    prov['pid'] = str(os.getpid())
+    odir = pathlib.Path(job['output'])
+    payload = json.dumps({'displayName': 'ethanol', 'source': 'openclatura', 'verified': True, 'trace': []}).encode()
+    (odir / 'response.json').write_bytes(payload)
+    manifest = {
+        'protocol': 1, 'kind': req['kind'], 'key': req['key'], 'token': job['token'],
+        'compatibility': req['compatibility'], 'inputSha256': req['inputSha256'],
+        'provenance': prov, 'payload': 'response.json', 'elapsedMs': 1.0,
+        'files': [{'name': 'response.json', 'size': len(payload), 'sha256': hashlib.sha256(payload).hexdigest()}],
+    }
+    (odir / 'manifest.json').write_text(json.dumps(manifest))
+    print('stray stdout print must not break protocol')
+    out.write(json.dumps({'ok': True}) + '\n')
+    out.flush()
+`
+	if err := os.WriteFile(filepath.Join(pkg, "__main__.py"), []byte(script), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DATABASE_URL", "secret-must-not-leak")
+	root := t.TempDir()
+	r := Runner{
+		Python:     python,
+		PythonPath: src,
+		Root:       root,
+		Path:       os.Getenv("PATH"),
+		Build:      "test",
+		Timeout:    5 * time.Second,
+		Kinds:      []string{"conformer", "nomenclature"},
+		Provenance: map[string]string{"build": "test", "python": "3"},
+		Warm:       true,
+	}
+	warm := newWarmSession(r)
+	defer warm.Close()
+
+	req1 := &contract.Request{Protocol: 1, Kind: "nomenclature", Key: strings.Repeat("b", 64), Compatibility: "openclatura-1", Input: "CCO", InputSHA256: "in1"}
+	m1, err := r.executeAttempt(context.Background(), req1, strings.Repeat("1", 32), warm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m2, err := r.executeAttempt(context.Background(), req1, strings.Repeat("2", 32), warm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m1.Provenance["pid"] == "" || m1.Provenance["pid"] != m2.Provenance["pid"] {
+		t.Fatalf("warm worker did not reuse process: pid1=%q pid2=%q", m1.Provenance["pid"], m2.Provenance["pid"])
+	}
+
+	// Hanging job must timeout, SIGKILL warm process, and let next job respawn cleanly.
+	hangReq := &contract.Request{Protocol: 1, Kind: "nomenclature", Key: strings.Repeat("c", 64), Compatibility: "openclatura-1", Input: "hang", InputSHA256: "in2"}
+	shortCtx, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
+	defer cancel()
+	if _, err = r.executeAttempt(shortCtx, hangReq, strings.Repeat("3", 32), warm); err == nil {
+		t.Fatal("hanging warm job should have timed out")
+	}
+
+	m3, err := r.executeAttempt(context.Background(), req1, strings.Repeat("4", 32), warm)
+	if err != nil {
+		t.Fatalf("warm worker did not recover after kill: %v", err)
+	}
+	if m3.Provenance["pid"] == m1.Provenance["pid"] {
+		t.Fatalf("expected new PID after timeout kill, still got %q", m3.Provenance["pid"])
+	}
+}

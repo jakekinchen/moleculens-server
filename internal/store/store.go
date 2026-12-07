@@ -10,7 +10,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sort"
+	"strconv"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -55,13 +57,36 @@ func ID() string {
 	}
 	return hex.EncodeToString(b)
 }
+
+type Options struct {
+	MaxConns         int32
+	StatementTimeout time.Duration
+}
+
+type JobCounts struct {
+	Pending int `json:"pending"`
+	Running int `json:"running"`
+	Done    int `json:"done"`
+	Error   int `json:"error"`
+}
+
 func Open(ctx context.Context, dsn string) (*Store, error) {
+	return OpenWithOptions(ctx, dsn, Options{MaxConns: 10, StatementTimeout: 5 * time.Second})
+}
+
+func OpenWithOptions(ctx context.Context, dsn string, opts Options) (*Store, error) {
 	cfg, err := pgxpool.ParseConfig(dsn)
 	if err != nil {
 		return nil, err
 	}
-	cfg.MaxConns = 12
-	cfg.ConnConfig.RuntimeParams["statement_timeout"] = "5000"
+	if opts.MaxConns > 0 {
+		cfg.MaxConns = opts.MaxConns
+	} else {
+		cfg.MaxConns = 10
+	}
+	if opts.StatementTimeout > 0 {
+		cfg.ConnConfig.RuntimeParams["statement_timeout"] = strconv.FormatInt(opts.StatementTimeout.Milliseconds(), 10)
+	}
 	p, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return nil, err
@@ -85,6 +110,9 @@ func (s *Store) Migrate(ctx context.Context) error {
 		return err
 	}
 	defer tx.Rollback(ctx)
+	if _, err = tx.Exec(ctx, `SET LOCAL statement_timeout = '300s'`); err != nil {
+		return err
+	}
 	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(782134092)`); err != nil {
 		return err
 	}
@@ -134,8 +162,14 @@ func (s *Store) Cached(ctx context.Context, key, kind string) (*Job, error) {
 	return scan(s.Pool.QueryRow(ctx, `SELECT `+columns+` FROM moleculens_v2.jobs WHERE cache_key=$1 AND kind=$2 AND state='done' AND available ORDER BY completed_at DESC LIMIT 1`, key, kind))
 }
 
-// Admit serializes the bounded count and active-key decision, not computation.
+// Admit uses a lock-free cache-hit fast path, and serializes only the bounded
+// count and active-key insert decision on cache misses.
 func (s *Store) Admit(ctx context.Context, kind, key string, request []byte, limit int) (*Job, bool, error) {
+	if j, err := s.Cached(ctx, key, kind); err == nil {
+		return j, true, nil
+	} else if !errors.Is(err, pgx.ErrNoRows) {
+		return nil, false, err
+	}
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
 		return nil, false, err
@@ -144,7 +178,7 @@ func (s *Store) Admit(ctx context.Context, kind, key string, request []byte, lim
 	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(782134093)`); err != nil {
 		return nil, false, err
 	}
-	j, err := scan(tx.QueryRow(ctx, `SELECT `+columns+` FROM moleculens_v2.jobs WHERE cache_key=$1 AND kind=$2 AND (state IN ('pending','running') OR (state='done' AND available)) ORDER BY (state='done') DESC,created_at DESC LIMIT 1`, key, kind))
+	j, err := scan(tx.QueryRow(ctx, `SELECT `+columns+` FROM moleculens_v2.jobs WHERE cache_key=$1 AND kind=$2 AND (state IN ('pending','running') OR (state='done' AND available)) ORDER BY (state='done') DESC,completed_at DESC NULLS LAST,created_at DESC LIMIT 1`, key, kind))
 	if err == nil {
 		return j, j.State == "done", tx.Commit(ctx)
 	}
@@ -160,6 +194,9 @@ func (s *Store) Admit(ctx context.Context, kind, key string, request []byte, lim
 	}
 	j, err = scan(tx.QueryRow(ctx, `INSERT INTO moleculens_v2.jobs(id,kind,cache_key,request) VALUES($1,$2,$3,$4) RETURNING `+columns, "g_"+ID(), kind, key, request))
 	if err != nil {
+		return nil, false, err
+	}
+	if _, err = tx.Exec(ctx, `SELECT pg_notify($1, $2)`, ChannelJobs, kind); err != nil {
 		return nil, false, err
 	}
 	return j, false, tx.Commit(ctx)
@@ -181,11 +218,20 @@ func (s *Store) Renew(ctx context.Context, j *Job, lease time.Duration) error {
 	return nil
 }
 
+func (s *Store) notify(ctx context.Context, channel, payload string) {
+	c, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if _, err := s.Pool.Exec(c, `SELECT pg_notify($1, $2)`, channel, payload); err != nil && ctx.Err() == nil {
+		slog.Debug("pg_notify failed", "channel", channel, "error", err)
+	}
+}
+
 // Complete is conditional. A lost commit acknowledgement is resolved by reading
 // the same token and exact manifest back; ambiguous files are retained.
 func (s *Store) Complete(ctx context.Context, j *Job, manifest []byte) error {
 	tag, err := s.Pool.Exec(ctx, `UPDATE moleculens_v2.jobs SET state='done',completed_at=now(),lease_until=NULL,manifest=$3,available=true,error_message=NULL WHERE id=$1 AND token=$2 AND state='running' AND lease_until>now()`, j.ID, j.Token, manifest)
 	if err == nil && tag.RowsAffected() == 1 {
+		s.notify(context.Background(), ChannelJobDone, j.ID)
 		return nil
 	}
 	c, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -193,6 +239,7 @@ func (s *Store) Complete(ctx context.Context, j *Job, manifest []byte) error {
 	var same bool
 	readErr := s.Pool.QueryRow(c, `SELECT state='done' AND token=$2 AND manifest=$3::jsonb FROM moleculens_v2.jobs WHERE id=$1`, j.ID, j.Token, manifest).Scan(&same)
 	if readErr == nil && same {
+		s.notify(context.Background(), ChannelJobDone, j.ID)
 		return nil
 	}
 	if err != nil {
@@ -211,6 +258,7 @@ func (s *Store) Fail(ctx context.Context, j *Job, message string) error {
 	if tag.RowsAffected() != 1 {
 		return ErrFenced
 	}
+	s.notify(context.Background(), ChannelJobDone, j.ID)
 	return nil
 }
 func (s *Store) Unavailable(ctx context.Context, j *Job) error {
@@ -221,12 +269,56 @@ func (s *Store) Unavailable(ctx context.Context, j *Job) error {
 // A lease grants publication authority, not proof that a process stopped. New
 // attempts get private paths and tokens; stale processes cannot publish.
 func (s *Store) Reap(ctx context.Context, maxAttempts int) error {
-	_, err := s.Pool.Exec(ctx, `UPDATE moleculens_v2.jobs SET state=CASE WHEN attempt<$1 THEN 'pending' ELSE 'error' END,completed_at=CASE WHEN attempt<$1 THEN NULL ELSE now() END,lease_until=NULL,error_message='worker lease expired' WHERE state='running' AND lease_until<=now()`, maxAttempts)
-	return err
+	tag, err := s.Pool.Exec(ctx, `UPDATE moleculens_v2.jobs SET state=CASE WHEN attempt<$1 THEN 'pending' ELSE 'error' END,completed_at=CASE WHEN attempt<$1 THEN NULL ELSE now() END,lease_until=NULL,error_message='worker lease expired' WHERE state='running' AND lease_until<=now()`, maxAttempts)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() > 0 {
+		s.notify(ctx, ChannelJobs, "")
+		s.notify(ctx, ChannelJobDone, "")
+	}
+	return nil
 }
 func (s *Store) Heartbeat(ctx context.Context, owner string, caps []byte) error {
 	_, err := s.Pool.Exec(ctx, `INSERT INTO moleculens_v2.workers(id,heartbeat,capabilities) VALUES($1,now(),$2) ON CONFLICT(id) DO UPDATE SET heartbeat=now(),capabilities=EXCLUDED.capabilities`, owner, caps)
 	return err
+}
+func (s *Store) RemoveWorker(ctx context.Context, owner string) error {
+	_, err := s.Pool.Exec(ctx, `DELETE FROM moleculens_v2.workers WHERE id=$1`, owner)
+	return err
+}
+func (s *Store) PruneWorkers(ctx context.Context, olderThan time.Duration) error {
+	_, err := s.Pool.Exec(ctx, `DELETE FROM moleculens_v2.workers WHERE heartbeat < now() - $1 * interval '1 second'`, olderThan.Seconds())
+	return err
+}
+func (s *Store) Counts(ctx context.Context) (JobCounts, error) {
+	var c JobCounts
+	err := s.Pool.QueryRow(ctx, `SELECT count(*) FILTER(WHERE state='pending'),count(*) FILTER(WHERE state='running'),count(*) FILTER(WHERE state='done'),count(*) FILTER(WHERE state='error') FROM moleculens_v2.jobs`).Scan(&c.Pending, &c.Running, &c.Done, &c.Error)
+	return c, err
+}
+func (s *Store) HeldAttempts(ctx context.Context) (map[string]bool, error) {
+	rows, err := s.Pool.Query(ctx, `SELECT cache_key,token FROM moleculens_v2.jobs WHERE token IS NOT NULL AND state IN ('pending','running','done')`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	held := make(map[string]bool)
+	for rows.Next() {
+		var key, token string
+		if err = rows.Scan(&key, &token); err != nil {
+			return nil, err
+		}
+		held[key+"/"+token] = true
+	}
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	return held, nil
+}
+func (s *Store) IsAttemptHeld(ctx context.Context, key, token string) (bool, error) {
+	var exists bool
+	err := s.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM moleculens_v2.jobs WHERE cache_key=$1 AND token=$2 AND state IN ('pending','running','done'))`, key, token).Scan(&exists)
+	return exists, err
 }
 func (s *Store) Ready(ctx context.Context, versions string) error {
 	var n int
@@ -257,5 +349,7 @@ func (s *Store) Retry(ctx context.Context, j *Job, reason string, maxAttempts in
 	if tag.RowsAffected() != 1 {
 		return ErrFenced
 	}
+	s.notify(context.Background(), ChannelJobs, j.Kind)
+	s.notify(context.Background(), ChannelJobDone, j.ID)
 	return nil
 }
