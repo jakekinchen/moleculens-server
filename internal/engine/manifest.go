@@ -62,6 +62,37 @@ func readBounded(path string, max int64) ([]byte, error) {
 	}
 	return b, err
 }
+
+// VerifyFile validates a single manifest file entry's path, regular-file mode,
+// exact byte size, and SHA-256 digest without reading unrelated artifacts.
+func VerifyFile(root string, f File) error {
+	if !validName(f.Name) || f.Size <= 0 || f.Size > MaxArtifacts {
+		return errors.New("invalid artifact entry")
+	}
+	path := filepath.Join(root, f.Name)
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || info.Size() != f.Size {
+		return errors.New("artifact size/type mismatch")
+	}
+	stream, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer stream.Close()
+	hash := sha256.New()
+	n, err := io.Copy(hash, io.LimitReader(stream, f.Size+1))
+	if err != nil {
+		return err
+	}
+	if n != f.Size || hex.EncodeToString(hash.Sum(nil)) != f.SHA256 {
+		return errors.New("artifact integrity failure")
+	}
+	return nil
+}
+
 func Load(root string, m *Manifest) ([]byte, error) {
 	if len(m.Files) == 0 || len(m.Files) > 64 || m.Payload != "response.json" {
 		return nil, errors.New("invalid artifact manifest")
@@ -78,31 +109,13 @@ func Load(root string, m *Manifest) ([]byte, error) {
 			return nil, errors.New("artifact budget exceeded")
 		}
 		total += f.Size
-		path := filepath.Join(root, f.Name)
 		if f.Name != m.Payload {
-			info, e := os.Lstat(path)
-			if e != nil {
-				return nil, e
-			}
-			if !info.Mode().IsRegular() || info.Size() != f.Size {
-				return nil, errors.New("artifact size/type mismatch")
-			}
-			stream, e := os.Open(path)
-			if e != nil {
-				return nil, e
-			}
-			hash := sha256.New()
-			n, e := io.Copy(hash, io.LimitReader(stream, f.Size+1))
-			stream.Close()
-			if e != nil {
-				return nil, e
-			}
-			if n != f.Size || hex.EncodeToString(hash.Sum(nil)) != f.SHA256 {
-				return nil, errors.New("artifact integrity failure")
+			if err := VerifyFile(root, f); err != nil {
+				return nil, err
 			}
 			continue
 		}
-		data, err := readBounded(path, MaxResult)
+		data, err := readBounded(filepath.Join(root, f.Name), MaxResult)
 		if err != nil {
 			return nil, err
 		}
@@ -110,13 +123,7 @@ func Load(root string, m *Manifest) ([]byte, error) {
 		if int64(len(data)) != f.Size || hex.EncodeToString(h[:]) != f.SHA256 {
 			return nil, errors.New("artifact integrity failure")
 		}
-
-		if f.Name == m.Payload {
-			if len(data) > MaxResult {
-				return nil, errors.New("response too large")
-			}
-			payload = data
-		}
+		payload = data
 	}
 	if payload == nil {
 		return nil, errors.New("payload absent")

@@ -21,7 +21,7 @@ import (
 	"github.com/jakekinchen/moleculens-server/internal/store"
 )
 
-func testAPI(t *testing.T) *API {
+func testAPI(t *testing.T) (*API, *store.Store) {
 	t.Helper()
 	dsn := os.Getenv("TEST_DATABASE_URL")
 	if dsn == "" {
@@ -54,7 +54,7 @@ func testAPI(t *testing.T) *API {
 		admin.Pool.Exec(ctx, "DROP DATABASE "+pgx.Identifier{name}.Sanitize()+" WITH(FORCE)")
 		admin.Pool.Close()
 	})
-	return &API{Store: s, Root: t.TempDir(), LegacyRoot: t.TempDir(), Capacity: 10}
+	return &API{Store: s, Root: t.TempDir(), LegacyRoot: t.TempDir(), Capacity: 10, MaxConcurrentReads: 2}, s
 }
 func httpCall(t *testing.T, h http.Handler, method, path string, body any) (int, map[string]any) {
 	t.Helper()
@@ -75,7 +75,7 @@ func water(t *testing.T) string {
 	return string(b)
 }
 func TestImmediateValidationHealthAndKindSafety(t *testing.T) {
-	a := testAPI(t)
+	a, s := testAPI(t)
 	h := a.Handler()
 	code, _ := httpCall(t, h, "POST", "/v1/orbitals/compute", map[string]any{"sdfContent": "bad", "clientCacheKey": "override"})
 	if code != 400 {
@@ -94,23 +94,23 @@ func TestImmediateValidationHealthAndKindSafety(t *testing.T) {
 	if code != 404 {
 		t.Fatal("cross-kind", code)
 	}
-	j, e := a.Store.Get(context.Background(), id, "conformer")
+	j, e := s.Get(context.Background(), id, "conformer")
 	if e != nil || j.State != "pending" {
 		t.Fatal(j, e)
 	}
 }
 func TestCutoverRollbackRetainsIDsArtifactsAndQuiesces(t *testing.T) {
-	a := testAPI(t)
+	a, s := testAPI(t)
 	ctx := context.Background()
 	req, e := contract.Normalize("conformer", mustJSON(map[string]any{"molblock2d": water(t), "geomVersion": "v1"}))
 	if e != nil {
 		t.Fatal(e)
 	}
-	j, _, e := a.Store.Admit(ctx, req.Kind, req.Key, mustJSON(req), 10)
+	j, _, e := s.Admit(ctx, req.Kind, req.Key, mustJSON(req), 10)
 	if e != nil {
 		t.Fatal(e)
 	}
-	attempt, e := a.Store.Claim(ctx, "worker", time.Minute)
+	attempt, e := s.Claim(ctx, "worker", time.Minute)
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -120,28 +120,39 @@ func TestCutoverRollbackRetainsIDsArtifactsAndQuiesces(t *testing.T) {
 	sum := sha256.Sum256(payload)
 	m := engine.Manifest{Protocol: 1, Kind: j.Kind, Key: j.Key, Token: *attempt.Token, Payload: "response.json", Files: []engine.File{{Name: "response.json", Size: int64(len(payload)), SHA256: hex.EncodeToString(sum[:])}}}
 	os.WriteFile(filepath.Join(root, "response.json"), payload, 0600)
-	if e = a.Store.Complete(ctx, attempt, mustJSON(m)); e != nil {
+	if e = s.Complete(ctx, attempt, mustJSON(m)); e != nil {
 		t.Fatal(e)
+	}
+	// Missing artifact filename on a valid Go job must return 404, not 503.
+	code, _ := httpCall(t, a.Handler(), "GET", "/v1/conformers/artifacts/"+j.Key+"/does-not-exist.sdf", nil)
+	if code != 404 {
+		t.Fatalf("missing artifact filename returned %d, want 404", code)
 	}
 	// Saturated readers must not report lost artifacts or invalidate a published result.
 	func() {
-		resultReads <- struct{}{}
-		resultReads <- struct{}{}
-		defer func() { <-resultReads; <-resultReads }()
+		a.init()
+		for range cap(a.readSlots) {
+			a.readSlots <- struct{}{}
+		}
+		defer func() {
+			for range cap(a.readSlots) {
+				<-a.readSlots
+			}
+		}()
 		for _, path := range []string{"/v1/conformers/jobs/" + j.ID, "/v1/conformers/artifacts/" + j.Key + "/response.json"} {
 			code, response := httpCall(t, a.Handler(), "GET", path, nil)
 			if code != 503 || response["detail"].(map[string]any)["code"] != "busy" {
 				t.Fatalf("capacity was misreported: %d %v", code, response)
 			}
 		}
-		historical, err := a.Store.Get(ctx, j.ID, j.Kind)
+		historical, err := s.Get(ctx, j.ID, j.Kind)
 		if err != nil || historical.State != "done" || !historical.Available {
 			t.Fatalf("capacity changed publication: %v %v", historical, err)
 		}
 	}()
 	// A fresh API process/handler represents both cutover and fenced rollback.
 	for _, quiesced := range []bool{false, true} {
-		next := &API{Store: a.Store, Root: a.Root, LegacyRoot: a.LegacyRoot, Capacity: 10, Quiesced: quiesced}
+		next := &API{Store: s, Root: a.Root, LegacyRoot: a.LegacyRoot, Capacity: 10, Quiesced: quiesced}
 		code, r := httpCall(t, next.Handler(), "GET", "/v1/conformers/jobs/"+j.ID, nil)
 		if code != 200 || r["status"] != "done" || r["sdf3d"] != water(t) {
 			t.Fatal(code, r)
@@ -154,20 +165,20 @@ func TestCutoverRollbackRetainsIDsArtifactsAndQuiesces(t *testing.T) {
 		}
 	}
 	os.Remove(filepath.Join(root, "response.json"))
-	code, _ := httpCall(t, a.Handler(), "GET", "/v1/conformers/jobs/"+j.ID, nil)
+	code, _ = httpCall(t, a.Handler(), "GET", "/v1/conformers/jobs/"+j.ID, nil)
 	if code != 503 {
 		t.Fatal("missing result", code)
 	}
-	historical, e := a.Store.Get(ctx, j.ID, j.Kind)
+	historical, e := s.Get(ctx, j.ID, j.Kind)
 	if e != nil || historical.State != "done" {
 		t.Fatal("history changed", historical, e)
 	}
 }
 func TestLegacyNamespaceReadOnlyAndWorkerIsolation(t *testing.T) {
-	a := testAPI(t)
+	a, s := testAPI(t)
 	ctx := context.Background()
 	meta := map[string]any{"quality": "embedded", "method": "etkdg_v3", "geom_version": "legacy"}
-	_, e := a.Store.Pool.Exec(ctx, `INSERT INTO public.jobs(id,cache_key,status,request_params,result_meta) VALUES('legacy-id','legacy-key','done',$1,$2)`, mustJSON(map[string]any{"job_type": "conformer"}), mustJSON(meta))
+	_, e := s.Pool.Exec(ctx, `INSERT INTO public.jobs(id,cache_key,status,request_params,result_meta) VALUES('legacy-id','legacy-key','done',$1,$2)`, mustJSON(map[string]any{"job_type": "conformer"}), mustJSON(meta))
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -182,15 +193,15 @@ func TestLegacyNamespaceReadOnlyAndWorkerIsolation(t *testing.T) {
 	if code != 404 {
 		t.Fatal(code)
 	}
-	_, _, e = a.Store.Admit(ctx, "orbital", "new-key", []byte(`{}`), 10)
+	_, _, e = s.Admit(ctx, "orbital", "new-key", []byte(`{}`), 10)
 	if e != nil {
 		t.Fatal(e)
 	}
 	var n int
-	if e = a.Store.Pool.QueryRow(ctx, `SELECT count(*) FROM public.jobs WHERE status='pending'`).Scan(&n); e != nil || n != 0 {
+	if e = s.Pool.QueryRow(ctx, `SELECT count(*) FROM public.jobs WHERE status='pending'`).Scan(&n); e != nil || n != 0 {
 		t.Fatal("legacy broad claim can see Go queue", n, e)
 	}
-	old, e := a.Store.Legacy(ctx, "legacy-id", "conformer")
+	old, e := s.Legacy(ctx, "legacy-id", "conformer")
 	if e != nil || old.State != "done" {
 		t.Fatal(old, e)
 	}
@@ -204,7 +215,7 @@ func mustJSON(v any) []byte {
 }
 
 func TestOrphanCollectionPreservesPublishedAndAmbiguous(t *testing.T) {
-	a := testAPI(t)
+	a, s := testAPI(t)
 	ctx := context.Background()
 	key := strings.Repeat("a", 64)
 	published := strings.Repeat("1", 32)
@@ -225,18 +236,18 @@ func TestOrphanCollectionPreservesPublishedAndAmbiguous(t *testing.T) {
 			os.Chtimes(path, old, old)
 		}
 	}
-	_, e := a.Store.Pool.Exec(ctx, `INSERT INTO moleculens_v2.jobs(id,kind,cache_key,request,state,token,manifest) VALUES('published','orbital',$1,'{}','done',$2,'{}')`, key, published)
+	_, e := s.Pool.Exec(ctx, `INSERT INTO moleculens_v2.jobs(id,kind,cache_key,request,state,token,manifest) VALUES('published','orbital',$1,'{}','done',$2,'{}')`, key, published)
 	if e != nil {
 		t.Fatal(e)
 	}
-	candidates, e := engine.CollectOrphans(ctx, a.Store, a.Root, false)
+	candidates, e := engine.CollectOrphans(ctx, s, a.Root, false)
 	if e != nil || len(candidates) != 1 || candidates[0] != key+"/"+retired {
 		t.Fatal(candidates, e)
 	}
 	if _, e = os.Stat(filepath.Join(a.Root, key, retired)); e != nil {
 		t.Fatal("dry run deleted bytes")
 	}
-	if _, e = engine.CollectOrphans(ctx, a.Store, a.Root, true); e != nil {
+	if _, e = engine.CollectOrphans(ctx, s, a.Root, true); e != nil {
 		t.Fatal(e)
 	}
 	if _, e = os.Stat(filepath.Join(a.Root, key, retired)); !os.IsNotExist(e) {

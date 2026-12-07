@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -19,26 +20,102 @@ import (
 	"github.com/jakekinchen/moleculens-server/internal/store"
 )
 
-var resultReads = make(chan struct{}, 2)
+const (
+	defaultMaxConcurrentRequests = 64
+	defaultMaxConcurrentReads    = 4
+)
+
 var errReadCapacity = errors.New("result read capacity reached")
 
-type API struct {
-	Store            *store.Store
-	Root, LegacyRoot string
-	Capacity         int
-	Origins          []string
-	Quiesced         bool
+// JobStore abstracts the durable PostgreSQL operations required by the HTTP API.
+type JobStore interface {
+	Ready(ctx context.Context, versions string) error
+	Counts(ctx context.Context) (store.JobCounts, error)
+	Admit(ctx context.Context, kind, key string, request []byte, limit int) (*store.Job, bool, error)
+	Get(ctx context.Context, id, kind string) (*store.Job, error)
+	Cached(ctx context.Context, key, kind string) (*store.Job, error)
+	Unavailable(ctx context.Context, j *store.Job) error
+	Legacy(ctx context.Context, id, kind string) (*store.LegacyJob, error)
+	LegacyArtifacts(ctx context.Context, key, kind string) ([]string, map[string]any, error)
 }
+
+type API struct {
+	Store                 JobStore
+	Notifier              *store.Notifier
+	Root, LegacyRoot      string
+	Capacity              int
+	Origins               []string
+	Quiesced              bool
+	MaxConcurrentRequests int
+	MaxConcurrentReads    int
+
+	initOnce  sync.Once
+	reqSlots  chan struct{}
+	readSlots chan struct{}
+}
+
+func (a *API) init() {
+	a.initOnce.Do(func() {
+		reqLimit := a.MaxConcurrentRequests
+		if reqLimit <= 0 {
+			reqLimit = defaultMaxConcurrentRequests
+		}
+		readLimit := a.MaxConcurrentReads
+		if readLimit <= 0 {
+			readLimit = defaultMaxConcurrentReads
+		}
+		a.reqSlots = make(chan struct{}, reqLimit)
+		a.readSlots = make(chan struct{}, readLimit)
+	})
+}
+
+func (a *API) acquireRead() (func(), error) {
+	a.init()
+	select {
+	case a.readSlots <- struct{}{}:
+		return func() { <-a.readSlots }, nil
+	default:
+		return nil, errReadCapacity
+	}
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+	bytes  int
+}
+
+func (r *statusRecorder) WriteHeader(code int) {
+	if r.status == 0 {
+		r.status = code
+	}
+	r.ResponseWriter.WriteHeader(code)
+}
+
+func (r *statusRecorder) Write(p []byte) (int, error) {
+	if r.status == 0 {
+		r.status = http.StatusOK
+	}
+	n, err := r.ResponseWriter.Write(p)
+	r.bytes += n
+	return n, err
+}
+
+func (r *statusRecorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }
 
 func write(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
-	json.NewEncoder(w).Encode(v)
+	if err := json.NewEncoder(w).Encode(v); err != nil {
+		slog.Debug("HTTP JSON write failed", "status", status, "error", err)
+	}
 }
+
 func failure(w http.ResponseWriter, status int, code, msg string) {
 	write(w, status, map[string]any{"detail": map[string]string{"code": code, "message": msg}})
 }
+
 func resultFailure(w http.ResponseWriter, err error, unavailable string) {
 	if errors.Is(err, errReadCapacity) {
 		w.Header().Set("Retry-After", "1")
@@ -47,9 +124,32 @@ func resultFailure(w http.ResponseWriter, err error, unavailable string) {
 	}
 	failure(w, 503, "result_unavailable", unavailable)
 }
+
+func (a *API) allowedOrigin(origin string) (string, bool) {
+	if origin == "" {
+		return "", false
+	}
+	for _, raw := range a.Origins {
+		o := strings.TrimSpace(raw)
+		if o == "" {
+			continue
+		}
+		if o == "*" || o == origin {
+			return o, true
+		}
+	}
+	return "", false
+}
+
 func (a *API) Handler() http.Handler {
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /live", func(w http.ResponseWriter, r *http.Request) { write(w, 200, map[string]any{"status": "alive"}) })
+	a.init()
+
+	// Health and readiness probes stay outside the request concurrency cap so
+	// busy compute traffic never causes false liveness/readiness failures.
+	probeMux := http.NewServeMux()
+	probeMux.HandleFunc("GET /live", func(w http.ResponseWriter, r *http.Request) {
+		write(w, 200, map[string]any{"status": "alive"})
+	})
 	health := func(w http.ResponseWriter, r *http.Request) {
 		c, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 		defer cancel()
@@ -59,68 +159,111 @@ func (a *API) Handler() http.Handler {
 			err = engine.CheckSpace(a.Root)
 		}
 		if err != nil {
+			slog.Warn("readiness check failed", "error", err)
 			failure(w, 503, "not_ready", "No ready chemistry worker or database unavailable")
 			return
 		}
 		write(w, 200, map[string]any{"status": "healthy", "version": "go-2", "database": true, "cacheDir": true})
 	}
-	mux.HandleFunc("GET /health", health)
-	mux.HandleFunc("GET /ready", health)
+	probeMux.HandleFunc("GET /health", health)
+	probeMux.HandleFunc("GET /ready", health)
+
+	apiMux := http.NewServeMux()
 	for path, kind := range map[string]string{"orbitals": "orbital", "electrostatics": "electrostatics", "conformers": "conformer"} {
-		mux.HandleFunc("POST /v1/"+path+"/compute", func(w http.ResponseWriter, r *http.Request) { a.submit(w, r, kind) })
-		mux.HandleFunc("GET /v1/"+path+"/jobs/{id}", func(w http.ResponseWriter, r *http.Request) { a.get(w, r, kind) })
-		mux.HandleFunc("GET /v1/"+path+"/artifacts/{key}/{file}", func(w http.ResponseWriter, r *http.Request) { a.artifact(w, r, kind) })
+		apiMux.HandleFunc("POST /v1/"+path+"/compute", func(w http.ResponseWriter, r *http.Request) { a.submit(w, r, kind) })
+		apiMux.HandleFunc("GET /v1/"+path+"/jobs/{id}", func(w http.ResponseWriter, r *http.Request) { a.get(w, r, kind) })
+		apiMux.HandleFunc("GET /v1/"+path+"/artifacts/{key}/{file}", func(w http.ResponseWriter, r *http.Request) { a.artifact(w, r, kind) })
 	}
-	mux.HandleFunc("POST /v1/nomenclature/explain", func(w http.ResponseWriter, r *http.Request) { a.submit(w, r, "nomenclature") })
+	apiMux.HandleFunc("POST /v1/nomenclature/explain", func(w http.ResponseWriter, r *http.Request) { a.submit(w, r, "nomenclature") })
 	// This metric describes durable current jobs; it does not fabricate legacy
 	// in-process cache-hit counters across service restarts.
-	mux.HandleFunc("GET /metrics/cache", func(w http.ResponseWriter, r *http.Request) {
-		var pending, running, done, failed int
-		err := a.Store.Pool.QueryRow(r.Context(), `SELECT count(*) FILTER(WHERE state='pending'),count(*) FILTER(WHERE state='running'),count(*) FILTER(WHERE state='done'),count(*) FILTER(WHERE state='error') FROM moleculens_v2.jobs`).Scan(&pending, &running, &done, &failed)
+	apiMux.HandleFunc("GET /metrics/cache", func(w http.ResponseWriter, r *http.Request) {
+		counts, err := a.Store.Counts(r.Context())
 		if err != nil {
+			slog.Error("cache metrics query failed", "error", err)
 			failure(w, 503, "database_unavailable", "Metrics unavailable")
 			return
 		}
-		write(w, 200, map[string]any{"scope": "durable_jobs", "pending": pending, "running": running, "done": done, "error": failed})
+		write(w, 200, map[string]any{
+			"scope":   "durable_jobs",
+			"pending": counts.Pending,
+			"running": counts.Running,
+			"done":    counts.Done,
+			"error":   counts.Error,
+		})
 	})
-	slots := make(chan struct{}, 4)
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		origin := r.Header.Get("Origin")
-		for _, o := range a.Origins {
-			if o == origin || o == "*" {
-				w.Header().Set("Access-Control-Allow-Origin", o)
-				w.Header().Add("Vary", "Origin")
-				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-				w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
-				break
-			}
-		}
-		if r.Method == http.MethodOptions {
-			w.WriteHeader(204)
-			return
-		}
+
+	guardedAPI := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		select {
-		case slots <- struct{}{}:
-			defer func() { <-slots }()
+		case a.reqSlots <- struct{}{}:
+			defer func() { <-a.reqSlots }()
 		default:
+			w.Header().Set("Retry-After", "1")
 			failure(w, 429, "busy", "HTTP capacity reached")
 			return
 		}
-		mux.ServeHTTP(w, r)
+		apiMux.ServeHTTP(w, r)
+	})
+
+	probeMux.Handle("/", guardedAPI)
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		rec := &statusRecorder{ResponseWriter: w}
+		if len(a.Origins) > 0 {
+			rec.Header().Add("Vary", "Origin")
+		}
+		if matched, ok := a.allowedOrigin(r.Header.Get("Origin")); ok {
+			rec.Header().Set("Access-Control-Allow-Origin", matched)
+			rec.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+			rec.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+		}
+		if r.Method == http.MethodOptions {
+			rec.WriteHeader(http.StatusNoContent)
+			return
+		}
+		probeMux.ServeHTTP(rec, r)
+		status := rec.status
+		if status == 0 {
+			status = http.StatusOK
+		}
+		if r.URL.Path != "/live" || status >= 400 {
+			level := slog.LevelInfo
+			if status >= 500 {
+				level = slog.LevelWarn
+			}
+			slog.Log(r.Context(), level, "http request",
+				"method", r.Method,
+				"path", r.URL.Path,
+				"status", status,
+				"bytes", rec.bytes,
+				"durationMs", time.Since(start).Milliseconds(),
+			)
+		}
 	})
 }
+
 func (a *API) submit(w http.ResponseWriter, r *http.Request, kind string) {
 	if a.Quiesced {
 		failure(w, 503, "quiesced", "Admission is stopped for maintenance")
 		return
 	}
 	if err := engine.CheckSpace(a.Root); err != nil {
+		slog.Warn("admission blocked: insufficient artifact storage", "kind", kind, "error", err)
 		failure(w, 503, "storage_unavailable", "Artifact storage unavailable")
 		return
 	}
 	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 4_000_000))
 	if err != nil {
-		failure(w, 413, "body_too_large", "Request exceeds limit")
+		if r.Context().Err() != nil {
+			return
+		}
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			failure(w, 413, "body_too_large", "Request exceeds limit")
+			return
+		}
+		failure(w, 400, "invalid_request", "Could not read request body")
 		return
 	}
 	req, err := contract.Normalize(kind, data)
@@ -139,6 +282,8 @@ func (a *API) submit(w http.ResponseWriter, r *http.Request, kind string) {
 	}
 	var j *store.Job
 	var cached bool
+	var cachedPayload []byte
+	var cachedManifest *engine.Manifest
 	// A corrupt cache pointer is invalidated independently, then one bounded
 	// admission retry creates/reuses a fresh job. Historical done is unchanged.
 	for attempt := 0; attempt < 2; attempt++ {
@@ -148,22 +293,27 @@ func (a *API) submit(w http.ResponseWriter, r *http.Request, kind string) {
 				w.Header().Set("Retry-After", "2")
 				failure(w, 429, "queue_full", err.Error())
 			} else {
+				slog.Error("job admission failed", "kind", kind, "key", req.Key, "error", err)
 				failure(w, 503, "database_unavailable", "Admission unavailable")
 			}
 			return
 		}
 		if cached {
-			if _, err = a.payload(j); err != nil {
-				if errors.Is(err, errReadCapacity) {
-					resultFailure(w, err, "Result unavailable")
+			p, m, pErr := a.payload(j)
+			if pErr != nil {
+				if errors.Is(pErr, errReadCapacity) {
+					resultFailure(w, pErr, "Result unavailable")
 					return
 				}
+				slog.Warn("cached artifact failed integrity check; invalidating", "job", j.ID, "key", j.Key, "error", pErr)
 				if e := a.Store.Unavailable(r.Context(), j); e != nil {
+					slog.Error("failed marking job unavailable", "job", j.ID, "error", e)
 					failure(w, 503, "result_unavailable", "Result unavailable")
 					return
 				}
 				continue
 			}
+			cachedPayload, cachedManifest = p, m
 		}
 		break
 	}
@@ -171,82 +321,165 @@ func (a *API) submit(w http.ResponseWriter, r *http.Request, kind string) {
 	if kind == "nomenclature" {
 		wait = 9 * time.Second
 	}
-	deadline := time.NewTimer(wait)
-	defer deadline.Stop()
-	ticker := time.NewTicker(50 * time.Millisecond)
-	defer ticker.Stop()
-waitLoop:
-	for wait > 0 && j.State != "done" && j.State != "error" {
-		select {
-		case <-r.Context().Done():
+	if wait > 0 && j.State != "done" && j.State != "error" {
+		wakeCh, unsub := a.Notifier.Subscribe(j.ID)
+		defer unsub()
+		// Re-check once after subscribing so completions racing with Subscribe are never missed.
+		j, err = a.Store.Get(r.Context(), j.ID, kind)
+		if err != nil {
+			slog.Error("job poll failed", "job", j.ID, "kind", kind, "error", err)
+			failure(w, 503, "database_unavailable", "Polling unavailable")
 			return
-		case <-deadline.C:
-			break waitLoop
-		case <-ticker.C:
-			j, err = a.Store.Get(r.Context(), j.ID, kind)
-			if err != nil {
-				failure(w, 503, "database_unavailable", "Polling unavailable")
-				return
+		}
+		if j.State != "done" && j.State != "error" {
+			deadline := time.NewTimer(wait)
+			defer deadline.Stop()
+			pollInterval := 50 * time.Millisecond
+			if a.Notifier != nil {
+				pollInterval = time.Second
+			}
+			ticker := time.NewTicker(pollInterval)
+			defer ticker.Stop()
+		waitLoop:
+			for j.State != "done" && j.State != "error" {
+				select {
+				case <-r.Context().Done():
+					return
+				case <-deadline.C:
+					break waitLoop
+				case <-wakeCh:
+					j, err = a.Store.Get(r.Context(), j.ID, kind)
+					if err != nil {
+						slog.Error("job poll failed after notification", "job", j.ID, "kind", kind, "error", err)
+						failure(w, 503, "database_unavailable", "Polling unavailable")
+						return
+					}
+				case <-ticker.C:
+					j, err = a.Store.Get(r.Context(), j.ID, kind)
+					if err != nil {
+						slog.Error("job poll failed", "job", j.ID, "kind", kind, "error", err)
+						failure(w, 503, "database_unavailable", "Polling unavailable")
+						return
+					}
+				}
 			}
 		}
 	}
 	if kind == "nomenclature" {
 		if j.State == "done" {
-			p, e := a.payload(j)
-			if e != nil {
-				resultFailure(w, e, "Naming result unavailable")
-				return
+			p := cachedPayload
+			if p == nil {
+				var e error
+				p, _, e = a.payload(j)
+				if e != nil {
+					if !errors.Is(e, errReadCapacity) {
+						slog.Warn("nomenclature result unavailable", "job", j.ID, "error", e)
+					}
+					resultFailure(w, e, "Naming result unavailable")
+					return
+				}
 			}
 			write(w, 200, json.RawMessage(p))
 			return
 		}
 		if j.State == "error" {
-			status, code, msg := 422, "naming_failed", message(j.Error)
-			if strings.HasPrefix(msg, "adapter: ") {
-				var detail struct {
-					Code       string `json:"code"`
-					Message    string `json:"message"`
-					HTTPStatus int    `json:"httpStatus"`
-				}
-				if json.Unmarshal([]byte(strings.TrimPrefix(msg, "adapter: ")), &detail) == nil {
-					if detail.HTTPStatus == 500 {
-						status = 500
-					}
-					code = detail.Code
-					msg = detail.Message
-				}
-			}
+			status, code, msg := parseNomenclatureError(j.Error)
 			failure(w, status, code, msg)
 			return
 		}
 		failure(w, 503, "naming_busy", "Naming job is still pending; retry the same request")
 		return
 	}
-	a.respond(w, r, j, cached)
+	a.respond(w, r, j, cached, cachedPayload, cachedManifest)
 }
+
 func message(p *string) string {
 	if p == nil {
 		return ""
 	}
 	return *p
 }
-func (a *API) payload(j *store.Job) ([]byte, error) {
-	select {
-	case resultReads <- struct{}{}:
-		defer func() { <-resultReads }()
-	default:
-		return nil, errReadCapacity
+
+type adapterErrorDetail struct {
+	Code       string `json:"code"`
+	Message    string `json:"message"`
+	HTTPStatus int    `json:"httpStatus"`
+}
+
+func parseAdapterError(raw string) (adapterErrorDetail, bool) {
+	if !strings.HasPrefix(raw, "adapter: ") {
+		return adapterErrorDetail{}, false
 	}
+	var detail adapterErrorDetail
+	if json.Unmarshal([]byte(strings.TrimPrefix(raw, "adapter: ")), &detail) != nil {
+		return adapterErrorDetail{}, false
+	}
+	return detail, true
+}
+
+func parseNomenclatureError(p *string) (int, string, string) {
+	raw := message(p)
+	if detail, ok := parseAdapterError(raw); ok {
+		status := 422
+		if detail.HTTPStatus == 500 {
+			status = 500
+		}
+		return status, detail.Code, detail.Message
+	}
+	return 422, "naming_failed", sanitizeProcessError(raw)
+}
+
+func sanitizeProcessError(raw string) string {
+	if !strings.HasPrefix(raw, "adapter process: ") {
+		return raw
+	}
+	body := strings.TrimPrefix(raw, "adapter process: ")
+	if strings.Contains(body, "context deadline exceeded") {
+		return "Calculation exceeded time limit"
+	}
+	if strings.Contains(body, "attempt disk budget exceeded") {
+		return "Calculation exceeded scratch storage budget"
+	}
+	if strings.Contains(body, "/") || strings.Contains(body, "lstat ") {
+		return "Chemistry process failed; retry the request"
+	}
+	return raw
+}
+
+func formatPublicError(p *string) *string {
+	if p == nil {
+		return nil
+	}
+	raw := *p
+	if detail, ok := parseAdapterError(raw); ok && detail.Message != "" {
+		msg := detail.Message
+		return &msg
+	}
+	clean := sanitizeProcessError(raw)
+	return &clean
+}
+
+func (a *API) payload(j *store.Job) ([]byte, *engine.Manifest, error) {
+	release, err := a.acquireRead()
+	if err != nil {
+		return nil, nil, err
+	}
+	defer release()
 	var m engine.Manifest
 	if err := json.Unmarshal(j.Manifest, &m); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if j.Token == nil || m.Key != j.Key || m.Token != *j.Token {
-		return nil, errors.New("manifest pointer mismatch")
+		return nil, nil, errors.New("manifest pointer mismatch")
 	}
-	return engine.Load(filepath.Join(a.Root, j.Key, *j.Token), &m)
+	p, err := engine.Load(filepath.Join(a.Root, j.Key, *j.Token), &m)
+	if err != nil {
+		return nil, nil, err
+	}
+	return p, &m, nil
 }
-func (a *API) respond(w http.ResponseWriter, r *http.Request, j *store.Job, cached bool) {
+
+func (a *API) respond(w http.ResponseWriter, r *http.Request, j *store.Job, cached bool, preloaded []byte, preManifest *engine.Manifest) {
 	status := j.State
 	if j.Kind == "conformer" {
 		if status == "error" {
@@ -257,20 +490,25 @@ func (a *API) respond(w http.ResponseWriter, r *http.Request, j *store.Job, cach
 	}
 	var publicError *string
 	if j.State == "error" {
-		publicError = j.Error
+		publicError = formatPublicError(j.Error)
 	}
 	response := map[string]any{"jobId": j.ID, "cacheKey": j.Key, "status": status, "cached": cached, "createdAt": j.Created, "errorMessage": publicError}
 	if j.State == "done" {
-		p, e := a.payload(j)
-		if e != nil {
-			if !errors.Is(e, errReadCapacity) {
-				a.Store.Unavailable(r.Context(), j)
+		p, m := preloaded, preManifest
+		if p == nil || m == nil {
+			var e error
+			p, m, e = a.payload(j)
+			if e != nil {
+				if !errors.Is(e, errReadCapacity) {
+					slog.Warn("completed job artifacts unavailable; invalidating cache pointer", "job", j.ID, "key", j.Key, "error", e)
+					if markErr := a.Store.Unavailable(r.Context(), j); markErr != nil {
+						slog.Error("failed marking job unavailable", "job", j.ID, "error", markErr)
+					}
+				}
+				resultFailure(w, e, "Job completed but its artifacts are unavailable")
+				return
 			}
-			resultFailure(w, e, "Job completed but its artifacts are unavailable")
-			return
 		}
-		var m engine.Manifest
-		json.Unmarshal(j.Manifest, &m)
 		response["computeTimeMs"] = m.ElapsedMS
 		if j.Kind == "conformer" {
 			var fields map[string]any
@@ -287,6 +525,7 @@ func (a *API) respond(w http.ResponseWriter, r *http.Request, j *store.Job, cach
 	}
 	write(w, 200, response)
 }
+
 func (a *API) get(w http.ResponseWriter, r *http.Request, kind string) {
 	id := r.PathValue("id")
 	if !strings.HasPrefix(id, "g_") {
@@ -298,15 +537,18 @@ func (a *API) get(w http.ResponseWriter, r *http.Request, kind string) {
 		if errors.Is(err, pgx.ErrNoRows) {
 			failure(w, 404, "not_found", "Job not found")
 		} else {
+			slog.Error("job lookup failed", "job", id, "kind", kind, "error", err)
 			failure(w, 503, "database_unavailable", "Job unavailable")
 		}
 		return
 	}
-	a.respond(w, r, j, false)
+	a.respond(w, r, j, false, nil, nil)
 }
+
 func safeSegment(s string) bool {
 	return s != "" && s != "." && s != ".." && filepath.Base(s) == s && !strings.ContainsAny(s, "/\\")
 }
+
 func (a *API) artifact(w http.ResponseWriter, r *http.Request, kind string) {
 	key, name := r.PathValue("key"), r.PathValue("file")
 	if !safeSegment(key) || !safeSegment(name) {
@@ -316,44 +558,75 @@ func (a *API) artifact(w http.ResponseWriter, r *http.Request, kind string) {
 	j, e := a.Store.Cached(r.Context(), key, kind)
 	if e == nil {
 		var m engine.Manifest
-		if json.Unmarshal(j.Manifest, &m) == nil {
-			if _, e = a.payload(j); e == nil {
-				for _, f := range m.Files {
-					if f.Name == name {
-						serveArtifact(w, r, filepath.Join(a.Root, key, m.Token, name))
-						return
-					}
-				}
+		if err := json.Unmarshal(j.Manifest, &m); err != nil || j.Token == nil || m.Key != j.Key || m.Token != *j.Token {
+			slog.Warn("invalid manifest pointer for artifact download", "job", j.ID, "key", key, "file", name, "error", err)
+			failure(w, 503, "result_unavailable", "Artifact unavailable")
+			return
+		}
+		var target *engine.File
+		for i := range m.Files {
+			if m.Files[i].Name == name {
+				target = &m.Files[i]
+				break
 			}
 		}
-		resultFailure(w, e, "Artifact unavailable")
+		if target == nil {
+			failure(w, 404, "not_found", "Artifact not found")
+			return
+		}
+		release, err := a.acquireRead()
+		if err != nil {
+			resultFailure(w, err, "Artifact unavailable")
+			return
+		}
+		dir := filepath.Join(a.Root, key, m.Token)
+		verifyErr := engine.VerifyFile(dir, *target)
+		release()
+		if verifyErr != nil {
+			slog.Warn("artifact verification failed", "job", j.ID, "key", key, "file", name, "error", verifyErr)
+			resultFailure(w, verifyErr, "Artifact unavailable")
+			return
+		}
+		serveArtifact(w, r, filepath.Join(dir, name))
 		return
 	}
 	if !errors.Is(e, pgx.ErrNoRows) {
+		slog.Error("artifact lookup failed", "key", key, "kind", kind, "error", e)
 		failure(w, 503, "database_unavailable", "Artifact lookup unavailable")
 		return
 	}
 	names, meta, e := a.Store.LegacyArtifacts(r.Context(), key, kind)
-	if e == nil {
-		dir, _ := meta["_artifact_dir"].(string)
-		if dir != "" && !safeSegment(dir) {
-			failure(w, 503, "result_unavailable", "Invalid artifact pointer")
+	if e != nil {
+		if !errors.Is(e, pgx.ErrNoRows) {
+			slog.Error("legacy artifact lookup failed", "key", key, "kind", kind, "error", e)
+			failure(w, 503, "database_unavailable", "Artifact lookup unavailable")
 			return
 		}
-		for _, f := range names {
-			if f == name {
-				path := filepath.Join(a.LegacyRoot, key, dir, name)
-				info, err := os.Lstat(path)
-				if err == nil && info.Mode().IsRegular() {
-					serveArtifact(w, r, path)
-					return
-				}
+		failure(w, 404, "not_found", "Artifact not found")
+		return
+	}
+	dir, _ := meta["_artifact_dir"].(string)
+	if dir != "" && !safeSegment(dir) {
+		failure(w, 503, "result_unavailable", "Invalid artifact pointer")
+		return
+	}
+	for _, f := range names {
+		if f == name {
+			path := filepath.Join(a.LegacyRoot, key, dir, name)
+			info, err := os.Lstat(path)
+			if err == nil && info.Mode().IsRegular() {
+				serveArtifact(w, r, path)
+				return
 			}
 		}
 	}
 	failure(w, 404, "not_found", "Artifact not found")
 }
+
 func serveArtifact(w http.ResponseWriter, r *http.Request, path string) {
+	// Extend per-response write deadline for large scientific files (e.g. .cube)
+	// so slow clients are not cut off by the shorter JSON WriteTimeout.
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(5 * time.Minute))
 	contentType := "application/octet-stream"
 	switch filepath.Ext(path) {
 	case ".json":
@@ -365,6 +638,7 @@ func serveArtifact(w http.ResponseWriter, r *http.Request, path string) {
 	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": filepath.Base(path)}))
 	http.ServeFile(w, r, path)
 }
+
 func rename(m map[string]any, keys map[string]string) map[string]any {
 	out := map[string]any{}
 	for k, v := range m {
@@ -375,12 +649,14 @@ func rename(m map[string]any, keys map[string]string) map[string]any {
 	}
 	return out
 }
+
 func (a *API) legacy(w http.ResponseWriter, r *http.Request, id, kind string) {
 	j, e := a.Store.Legacy(r.Context(), id, kind)
 	if e != nil {
 		if errors.Is(e, pgx.ErrNoRows) {
 			failure(w, 404, "not_found", "Job not found")
 		} else {
+			slog.Error("legacy job lookup failed", "job", id, "kind", kind, "error", e)
 			failure(w, 503, "database_unavailable", "Legacy job unavailable")
 		}
 		return
@@ -411,6 +687,7 @@ func (a *API) legacy(w http.ResponseWriter, r *http.Request, id, kind string) {
 	}
 	write(w, 200, response)
 }
+
 func (a *API) legacyPayload(j *store.LegacyJob) (map[string]any, error) {
 	dir, _ := j.Meta["_artifact_dir"].(string)
 	if !safeSegment(j.Key) || (dir != "" && !safeSegment(dir)) {

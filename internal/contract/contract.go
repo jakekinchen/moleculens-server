@@ -98,11 +98,31 @@ func alias(m map[string]any) error {
 	}
 	return nil
 }
-func allowed(m map[string]any, names string) error {
-	set := map[string]bool{}
+
+var (
+	orbitalMethodRe = regexp.MustCompile(`^[a-z0-9_-]{1,40}$`)
+	allowedMethods  = map[string]string{
+		"electrostatics": "|xtb-gfn2|gasteiger|",
+		"conformer":      "|etkdg_v3|etkdg_v2|etkdg|",
+	}
+	orbitalFields        = fieldSet("sdfContent method charge multiplicity inchiKey clientCacheKey smiles basis orbitals gridSpacing isovalue densityIsovalue")
+	electrostaticsFields = fieldSet("sdfContent method charge multiplicity inchiKey clientCacheKey smiles surface potential no_com no_reorient")
+	surfaceFields        = fieldSet("gridSpacing probeRadius padding")
+	potentialFields      = fieldSet("units softeningEpsilon clampPercentiles")
+	conformerFields      = fieldSet("molblock2d params waitMs geomVersion seed forceField optimize numConformers clientCacheKey smiles inchiKey")
+	conformerParamFields = fieldSet("method opt maxAttempts maxOptIters addHs seed")
+	nomenclatureFields   = fieldSet("smiles molblock verifyOpsin")
+)
+
+func fieldSet(names string) map[string]bool {
+	set := make(map[string]bool)
 	for _, k := range strings.Fields(names) {
 		set[k] = true
 	}
+	return set
+}
+
+func allowed(m map[string]any, set map[string]bool) error {
 	for k := range m {
 		if !set[k] {
 			return fmt.Errorf("unsupported field %q", k)
@@ -194,11 +214,9 @@ func Normalize(kind string, data []byte) (*Request, error) {
 				return nil, fmt.Errorf("%s must be true", k)
 			}
 		}
-		fields := "sdfContent method charge multiplicity inchiKey clientCacheKey smiles"
-		if kind == "orbital" {
-			fields += " basis orbitals gridSpacing isovalue densityIsovalue"
-		} else {
-			fields += " surface potential no_com no_reorient"
+		fields := orbitalFields
+		if kind == "electrostatics" {
+			fields = electrostaticsFields
 		}
 		if err = allowed(m, fields); err != nil {
 			return nil, err
@@ -255,7 +273,7 @@ func Normalize(kind string, data []byte) (*Request, error) {
 			if e != nil {
 				return nil, e
 			}
-			if e = allowed(surface, "gridSpacing probeRadius padding"); e != nil {
+			if e = allowed(surface, surfaceFields); e != nil {
 				return nil, e
 			}
 			setn(surface, "gridSpacing", .25, .1, 1, false)
@@ -265,7 +283,7 @@ func Normalize(kind string, data []byte) (*Request, error) {
 			if e != nil {
 				return nil, e
 			}
-			if e = allowed(potential, "units softeningEpsilon clampPercentiles"); e != nil {
+			if e = allowed(potential, potentialFields); e != nil {
 				return nil, e
 			}
 			sets(potential, "units", "kcal/mol/e", 20)
@@ -283,10 +301,16 @@ func Normalize(kind string, data []byte) (*Request, error) {
 			if !lok || !hok || lo < 0 || hi > 100 || lo >= hi {
 				return nil, errors.New("invalid clamp percentiles")
 			}
-			p["clampPercentiles"] = a
+			if lo == 0 {
+				lo = 0
+			}
+			if hi == 0 {
+				hi = 0
+			}
+			p["clampPercentiles"] = []any{lo, hi}
 		}
 	case "conformer":
-		if err = allowed(m, "molblock2d params waitMs geomVersion seed forceField optimize numConformers clientCacheKey smiles inchiKey"); err != nil {
+		if err = allowed(m, conformerFields); err != nil {
 			return nil, err
 		}
 		r.Input, err = str(m, "molblock2d", "", MaxInput)
@@ -300,7 +324,7 @@ func Normalize(kind string, data []byte) (*Request, error) {
 		if e != nil {
 			return nil, e
 		}
-		if e = allowed(opts, "method opt maxAttempts maxOptIters addHs seed"); e != nil {
+		if e = allowed(opts, conformerParamFields); e != nil {
 			return nil, e
 		}
 		n, e := number(m, "numConformers", 1, 1, 1, true)
@@ -369,7 +393,7 @@ func Normalize(kind string, data []byte) (*Request, error) {
 		r.WaitMS = int(wait)
 		r.Fallback = "preserve-original-planar"
 	case "nomenclature":
-		if err = allowed(m, "smiles molblock verifyOpsin"); err != nil {
+		if err = allowed(m, nomenclatureFields); err != nil {
 			return nil, err
 		}
 		r.Input, err = str(m, "smiles", "", 4096)
@@ -394,8 +418,7 @@ func Normalize(kind string, data []byte) (*Request, error) {
 	if method, ok := p["method"].(string); ok {
 		method = strings.ToLower(method)
 		p["method"] = method
-		allowedMethods := map[string]string{"orbital": "|scf|hf|b3lyp|pbe|pbe0|mp2|", "electrostatics": "|xtb-gfn2|gasteiger|", "conformer": "|etkdg_v3|etkdg_v2|etkdg|"}
-		if (kind == "orbital" && !regexp.MustCompile(`^[a-z0-9_-]{1,40}$`).MatchString(method)) || (kind != "orbital" && !strings.Contains(allowedMethods[kind], "|"+method+"|")) {
+		if (kind == "orbital" && !orbitalMethodRe.MatchString(method)) || (kind != "orbital" && !strings.Contains(allowedMethods[kind], "|"+method+"|")) {
 			return nil, errors.New("unsupported method")
 		}
 	}

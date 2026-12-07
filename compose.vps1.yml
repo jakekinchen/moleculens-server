@@ -95,7 +95,7 @@ services:
   short:
     <<: *app
     image: ${MOLECULENS_WORKER_IMAGE:?set immutable worker image}
-    command: [worker, --kinds, 'conformer,nomenclature', --artifacts, /var/go-artifacts, --python, /opt/conda/bin/python, --python-path, /app/src, --timeout, 2h, --attempt-disk-mib, '1024', --lease, 30s]
+    command: [worker, --kinds, 'conformer,nomenclature', --warm, --artifacts, /var/go-artifacts, --python, /opt/conda/bin/python, --python-path, /app/src, --timeout, 2h, --attempt-disk-mib, '1024', --lease, 30s]
     environment:
       DATABASE_URL: ${DATABASE_URL:?set encoded PostgreSQL URL on the private network}
       ENGINE_BUILD: ${MOLECULENS_WORKER_IMAGE:?set immutable worker image}

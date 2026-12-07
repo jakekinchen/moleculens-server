@@ -1,5 +1,7 @@
 # Qualification platform is explicitly linux/amd64. Bump compatibility versions
 # on scientific, native dependency, compiler or architecture changes.
+# Debian apt packages track trixie security updates rather than superseded point
+# revisions; exact Java provenance is recorded in every manifest and image ID.
 FROM psi4/psi4@sha256:5064c27a248d1b96ae13758d78569d310df196a8b0879b9118d8bdadf32e0748
 USER root
 COPY docker/apt-engine.lock /tmp/apt-engine.lock
