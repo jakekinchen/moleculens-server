@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import atexit
 import os
+import subprocess
 import tempfile
 from dataclasses import dataclass
 from functools import wraps
 from importlib.metadata import version
+from importlib.resources import files as pkg_files
 from pathlib import Path
 from threading import Lock
 from typing import Any, Literal
@@ -75,8 +78,137 @@ def _safe_py2opsin(delegate: Any) -> Any:
     return wrapped
 
 
+class _PersistentOpsin:
+    """Keep one bounded OPSIN JVM alive over stdin/stdout to avoid ~1.5s JVM cold starts."""
+
+    def __init__(self, command: list[str] | None = None) -> None:
+        self._command = command
+        self._lock = Lock()
+        self._proc: subprocess.Popen[str] | None = None
+        atexit.register(self.close)
+
+    def _resolve_command(self) -> list[str]:
+        if self._command is not None:
+            return list(self._command)
+        jar = str(pkg_files("py2opsin") / "opsin-cli-2.9.0-jar-with-dependencies.jar")
+        if not Path(jar).is_file():
+            raise FileNotFoundError(f"OPSIN jar not found: {jar}")
+        return ["java", "-Xmx192m", "-jar", jar, "-osmi"]
+
+    def _ensure_started(self) -> subprocess.Popen[str]:
+        if self._proc is not None and self._proc.poll() is None:
+            return self._proc
+        self._close_unlocked()
+        self._proc = subprocess.Popen(
+            self._resolve_command(),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            bufsize=1,
+        )
+        return self._proc
+
+    def _close_unlocked(self) -> None:
+        proc = self._proc
+        self._proc = None
+        if proc is None:
+            return
+        try:
+            if proc.stdin is not None:
+                proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=2)
+        except OSError:
+            pass
+
+    def close(self) -> None:
+        with self._lock:
+            self._close_unlocked()
+
+    def parse_one(self, name: str) -> str:
+        with self._lock:
+            for attempt in range(2):
+                proc = self._ensure_started()
+                assert proc.stdin is not None and proc.stdout is not None
+                try:
+                    proc.stdin.write(name + "\n")
+                    proc.stdin.flush()
+                    line = proc.stdout.readline()
+                    if line == "":
+                        raise EOFError("OPSIN JVM exited unexpectedly")
+                    return line.rstrip("\r\n")
+                except (OSError, EOFError):
+                    self._close_unlocked()
+                    if attempt == 1:
+                        raise
+            raise RuntimeError("OPSIN query exhausted retries")
+
+
+_PERSISTENT_OPSIN = _PersistentOpsin()
+
+
+def _can_use_persistent_opsin(
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> tuple[bool, Any]:
+    if not args and "chemical_name" not in kwargs:
+        return False, None
+    chemical_name = args[0] if args else kwargs["chemical_name"]
+    if len(args) > 1:
+        if args[1] != "SMILES":
+            return False, None
+        if any(bool(a) for a in args[2:6]):
+            return False, None
+        if len(args) > 6 and args[6] != "default":
+            return False, None
+    if kwargs.get("output_format", "SMILES") != "SMILES":
+        return False, None
+    if any(
+        kwargs.get(flag, False)
+        for flag in ("allow_acid", "allow_radicals", "allow_bad_stereo", "wildcard_radicals")
+    ):
+        return False, None
+    if kwargs.get("jar_fpath", "default") != "default":
+        return False, None
+    if isinstance(chemical_name, str):
+        if "\n" in chemical_name or "\r" in chemical_name:
+            return False, None
+        return True, chemical_name
+    if isinstance(chemical_name, list) and all(
+        isinstance(item, str) and "\n" not in item and "\r" not in item for item in chemical_name
+    ):
+        return True, chemical_name
+    return False, None
+
+
+def _persistent_py2opsin(delegate: Any, client: _PersistentOpsin | None = None) -> Any:
+    """Route default SMILES OPSIN calls through a warm JVM, falling back to delegate."""
+    opsin = client or _PERSISTENT_OPSIN
+
+    @wraps(delegate)
+    def wrapped(*args: Any, **kwargs: Any) -> Any:
+        eligible, names = _can_use_persistent_opsin(args, kwargs)
+        if eligible:
+            try:
+                if isinstance(names, str):
+                    return opsin.parse_one(names)
+                return [opsin.parse_one(item) for item in names]
+            except (OSError, EOFError):
+                pass
+        return delegate(*args, **kwargs)
+
+    setattr(wrapped, "__moleculens_safe_tmp__", True)  # noqa: B010
+    return wrapped
+
+
 def _ensure_safe_opsin_tempfiles() -> None:
-    """Patch py2opsin once so concurrent API calls never share a cwd-relative file."""
+    """Patch py2opsin once to use a persistent JVM with unique-tempfile fallback."""
 
     try:
         import py2opsin
@@ -85,7 +217,7 @@ def _ensure_safe_opsin_tempfiles() -> None:
     with _PY2OPSIN_PATCH_LOCK:
         if getattr(py2opsin.py2opsin, "__moleculens_safe_tmp__", False):
             return
-        py2opsin.py2opsin = _safe_py2opsin(py2opsin.py2opsin)
+        py2opsin.py2opsin = _persistent_py2opsin(_safe_py2opsin(py2opsin.py2opsin))
 
 
 class NomenclatureError(Exception):

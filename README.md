@@ -50,25 +50,31 @@ moleculens gc --artifacts /var/go-artifacts       # Orphan attempt dry-run (add 
 | `--capacity` | — | `100` | Max pending + running jobs (`1..10000`) |
 | `--max-requests` | `MAX_CONCURRENT_REQUESTS` | `64` | Max concurrent non-probe HTTP requests (`4..1024`) |
 | `--max-reads` | `MAX_CONCURRENT_READS` | `4` | Max concurrent artifact integrity reads (`1..32`) |
+| `--rate-submit-rpm` / `--rate-submit-burst` | `RATE_SUBMIT_RPM` / `RATE_SUBMIT_BURST` | `30` / `10` | Per-IP `POST` rate limit (`0` disables) |
+| `--rate-read-rpm` / `--rate-read-burst` | `RATE_READ_RPM` / `RATE_READ_BURST` | `300` / `60` | Per-IP `GET` rate limit (`0` disables) |
+| `--admission-token` | `ADMISSION_TOKEN` | unset | Optional `Authorization: Bearer` token for `POST /v1/*` |
 | `--db-max-conns` | `DB_MAX_CONNS` | `10` (api) / `4` (worker) / `2` (gc, migrate) | Per-role PostgreSQL pool ceiling (`2..64`) |
 | `--kinds` | — | all | Comma-separated worker classes (`orbital,electrostatics` or `conformer,nomenclature`) |
-| `--warm` | — | `false` | Bounded persistent stdio adapter (permitted only for `conformer`/`nomenclature` workers) |
+| `--warm` | — | `false` | Bounded persistent stdio adapter (permitted only for `conformer`/`nomenclature` workers; keeps OPSIN JVM warm) |
 | `--lease` | — | `30s` | Worker attempt lease duration (`>=15s`) |
-| `--timeout` | — | `5m` | Max attempt duration (`1s..2h`; nomenclature is fixed at `8s`) |
+| `--timeout` | — | `5m` | Default max attempt duration (`1s..2h`) |
+| `--orbital-timeout` / `--electrostatics-timeout` / `--conformer-timeout` / `--nomenclature-timeout` | — | `0` / `15m` / `45s` / `8s` | Per-kind attempt deadlines (`0` uses `--timeout`) |
 | `--attempt-disk-mib` | — | `1024` | Private scratch budget per attempt in MiB (`1024..16384`) |
+| `--evict-target-free-gib` / `--evict-min-age` | — | `0` (off) / `168h` | Optional cold-artifact LRU eviction target for `gc` |
 | `--psi4-threads` | `PSI4_NUM_THREADS` | `1` | Psi4 / OpenMP / OpenBLAS thread count (`1..32`) |
 | `--psi4-memory-mb` | `PSI4_MEMORY_MB` | `1024` | Psi4 memory limit in MB (`256..65536`) |
 | `--quiesced` | — | `false` | Serve existing jobs/artifacts while returning 503 on new admissions |
 
 ## API Endpoints
 
-- `GET /live` — Process liveness (never blocked by request concurrency limits)
-- `GET /health`, `GET /ready` — Readiness (DB + live compatible workers covering all kinds + storage reserve)
+- `GET /live` — Process liveness (never blocked by concurrency/rate limits)
+- `GET /health`, `GET /ready` — Readiness (DB + live compatible workers with per-kind capabilities + storage reserve)
+- `GET /metrics` — Prometheus exposition metrics (HTTP latency/status, cache hits/misses, rate limits, job states, active workers, disk bytes; blocked externally by Caddy)
 - `GET /metrics/cache` — Durable job state counts (blocked externally by Caddy in `docker/Caddyfile.vps1`)
 - `POST /v1/orbitals/compute`, `GET /v1/orbitals/jobs/{id}`, `GET /v1/orbitals/artifacts/{key}/{file}`
 - `POST /v1/electrostatics/compute`, `GET /v1/electrostatics/jobs/{id}`, `GET /v1/electrostatics/artifacts/{key}/{file}`
 - `POST /v1/conformers/compute`, `GET /v1/conformers/jobs/{id}`, `GET /v1/conformers/artifacts/{key}/{file}`
-- `POST /v1/nomenclature/explain` — Guarded Openclatura + OPSIN systematic naming with viewer-safe atom mapping
+- `POST /v1/nomenclature/explain` — Guarded Openclatura + persistent-JVM OPSIN systematic naming with viewer-safe atom mapping
 
 ## Building & Testing
 

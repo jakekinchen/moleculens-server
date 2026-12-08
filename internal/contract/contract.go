@@ -99,6 +99,23 @@ func alias(m map[string]any) error {
 	return nil
 }
 
+var MaxAtomsByKind = map[string]int{
+	"orbital":        150,
+	"electrostatics": 300,
+	"conformer":      300,
+}
+
+func validateSDFForKind(kind, s string) error {
+	n, err := parseAndValidateSDF(s, 999)
+	if err != nil {
+		return fmt.Errorf("SDF: %w", err)
+	}
+	if limit, ok := MaxAtomsByKind[kind]; ok && n > limit {
+		return fmt.Errorf("molecule has %d atoms; maximum supported for %s is %d", n, kind, limit)
+	}
+	return nil
+}
+
 var (
 	orbitalMethodRe = regexp.MustCompile(`^[a-z0-9_-]{1,40}$`)
 	allowedMethods  = map[string]string{
@@ -225,8 +242,8 @@ func Normalize(kind string, data []byte) (*Request, error) {
 		if err != nil {
 			return nil, err
 		}
-		if err = ValidateSDF(r.Input); err != nil {
-			return nil, fmt.Errorf("SDF: %w", err)
+		if err = validateSDFForKind(kind, r.Input); err != nil {
+			return nil, err
 		}
 		setn(m, "charge", 0, -10, 10, true)
 		maxSpin := float64(10)
@@ -317,8 +334,8 @@ func Normalize(kind string, data []byte) (*Request, error) {
 		if err != nil {
 			return nil, err
 		}
-		if err = ValidateSDF(r.Input); err != nil {
-			return nil, fmt.Errorf("SDF: %w", err)
+		if err = validateSDFForKind(kind, r.Input); err != nil {
+			return nil, err
 		}
 		opts, e := object(m, "params")
 		if e != nil {
@@ -454,47 +471,52 @@ const Elements = "H He Li Be B C N O F Ne Na Mg Al Si P S Cl Ar K Ca Sc Ti V Cr 
 
 // ValidateSDF is structural only. RDKit/Psi4 remain chemical authorities.
 func ValidateSDF(s string) error {
+	_, err := parseAndValidateSDF(s, 999)
+	return err
+}
+
+func parseAndValidateSDF(s string, maxAtoms int) (int, error) {
 	if len(s) == 0 || len(s) > MaxInput {
-		return errors.New("invalid SDF size")
+		return 0, errors.New("invalid SDF size")
 	}
 	lines := strings.Split(strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", "\n"), "\n")
 	if len(lines) < 5 || len(lines[3]) < 6 {
-		return errors.New("SDF counts line missing")
+		return 0, errors.New("SDF counts line missing")
 	}
 	if !strings.Contains(lines[3], "V2000") {
-		return errors.New("only V2000 is supported")
+		return 0, errors.New("only V2000 is supported")
 	}
 	n, err := strconv.Atoi(strings.TrimSpace(lines[3][:3]))
-	if err != nil || n < 1 || n > 999 {
-		return errors.New("invalid atom count")
+	if err != nil || n < 1 || n > maxAtoms {
+		return 0, errors.New("invalid atom count")
 	}
 	b, err := strconv.Atoi(strings.TrimSpace(lines[3][3:6]))
 	if err != nil || b < 0 || b > 999 || len(lines) < 4+n+b+1 {
-		return errors.New("invalid bond count or truncated SDF")
+		return 0, errors.New("invalid bond count or truncated SDF")
 	}
 	for _, line := range lines[4 : 4+n] {
 		if len(line) < 34 {
-			return errors.New("truncated atom record")
+			return 0, errors.New("truncated atom record")
 		}
 		for i := 0; i < 3; i++ {
 			x, e := strconv.ParseFloat(strings.TrimSpace(line[i*10:i*10+10]), 64)
 			if e != nil || math.IsNaN(x) || math.IsInf(x, 0) || math.Abs(x) > 1e6 {
-				return errors.New("invalid atom coordinate")
+				return 0, errors.New("invalid atom coordinate")
 			}
 		}
 		element := strings.TrimSpace(line[31:34])
 		if !strings.Contains(" "+Elements+" ", " "+element+" ") {
-			return errors.New("unknown element")
+			return 0, errors.New("unknown element")
 		}
 	}
 	for _, line := range lines[4+n : 4+n+b] {
 		if len(line) < 9 {
-			return errors.New("truncated bond record")
+			return 0, errors.New("truncated bond record")
 		}
 		for i := 0; i < 2; i++ {
 			x, e := strconv.Atoi(strings.TrimSpace(line[i*3 : i*3+3]))
 			if e != nil || x < 1 || x > n {
-				return errors.New("invalid bond atom index")
+				return 0, errors.New("invalid bond atom index")
 			}
 		}
 	}
@@ -506,7 +528,7 @@ func ValidateSDF(s string) error {
 		}
 	}
 	if !end {
-		return errors.New("missing M END")
+		return 0, errors.New("missing M END")
 	}
-	return nil
+	return n, nil
 }

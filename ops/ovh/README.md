@@ -2,7 +2,9 @@
 
 Runtime: `/opt/moleculens`, project `moleculens-vps1`. Use the immutable image IDs in the current launch receipt. The private `.env` is root-owned, mode 0600. Only Caddy publishes ports. Keep legacy artifacts read-only and separate from new attempt storage.
 
-`backup-database.sh` and the two systemd units are the deployed daily logical backup. Install the script at `/opt/moleculens/backup-database.sh` and the units under `/etc/systemd/system/`; then enable `moleculens-database-backup.timer`. Dumps retain seven versions under `/var/backups/moleculens`. Copy a matching dump and artifact archive off-host before a destructive maintenance operation. Provider automated backups are separate; a provider snapshot restore has not been demonstrated.
+`backup-database.sh` and the two systemd units are the deployed daily logical backup. Install the script at `/opt/moleculens/backup-database.sh` and the units under `/etc/systemd/system/`; then enable `moleculens-database-backup.timer`. Dumps retain seven local versions under `/var/backups/moleculens`. To enable automatic off-host replication (Cloudflare R2, Backblaze B2, or S3) and dead-man's-switch alerting, create root-owned `/etc/moleculens/backup.env` (`0600`) with `BACKUP_RCLONE_REMOTE` (or `BACKUP_S3_URI`), optional `BACKUP_AGE_RECIPIENT`, and `BACKUP_HEALTHCHECK_URL`. Install `check-host-health.sh` + `moleculens-healthcheck.{service,timer}` with `/etc/moleculens/healthcheck.env` (`HEALTHCHECK_URL`, `MIN_FREE_GIB`) for 5-minute readiness/disk/container alerting.
+
+Optional cold-artifact LRU eviction is supported by `moleculens gc --evict-target-free-gib <N> --evict-min-age 168h --apply` (disabled by default; `gc` retains all completed results unless `--evict-target-free-gib` is explicitly set).
 
 Run a logical restore check while job rows are stable (quiesce admission and wait for active attempts to finish first):
 

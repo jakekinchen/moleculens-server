@@ -21,29 +21,34 @@ jobs:
       TEST_DATABASE_URL: postgresql://moleculens_test:isolated_test_password@127.0.0.1:5432/moleculens_test
       DATABASE_URL: postgresql://moleculens_test:isolated_test_password@127.0.0.1:5432/moleculens_test
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version: '1.27.3'
-      - uses: astral-sh/setup-uv@v4
-      - uses: actions/setup-java@v4
+      - uses: astral-sh/setup-uv@v10
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '21'
+      - uses: docker/setup-buildx-action@v4
       - run: uv sync --frozen --extra dev
       - run: uv run ruff check . && uv run ruff format --check .
       - run: uv run pytest tests/unit -q
       - run: go vet ./... && go test -race ./...
       - name: Build pinned native candidate
+        env:
+          BUILDX_GHA_CACHE: '1'
         run: scripts/build_go_release.sh
       - name: Explicit migration and isolated services
         run: |
           build/moleculens-linux migrate
           mkdir -p var/ci-artifacts var/ci-legacy
           chmod 777 var/ci-artifacts
-          engine_image_id=$(docker image inspect moleculens-go-worker:candidate --format '{{.Id}}')
-          docker run -d --name qualified-worker --network host --memory 3g --cpus 2 --pids-limit 128 --init -e DATABASE_URL -e "ENGINE_BUILD=$engine_image_id" -v "$PWD/var/ci-artifacts:/var/go-artifacts" moleculens-go-worker:candidate
-          docker run -d --name qualified-api --network host --memory 512m -e DATABASE_URL -v "$PWD/var/ci-artifacts:/var/go-artifacts:ro" -v "$PWD/var/ci-legacy:/var/legacy-artifacts:ro" moleculens-go-api:candidate
+          qm_image_id=$(docker image inspect moleculens-go-worker:candidate --format '{{.Id}}')
+          short_image_id=$(docker image inspect moleculens-go-worker-short:candidate --format '{{.Id}}')
+          docker run -d --name qualified-worker --network host --memory 3g --cpus 2 --pids-limit 128 --init -e DATABASE_URL -e "ENGINE_BUILD=$qm_image_id" -v "$PWD/var/ci-artifacts:/var/go-artifacts" moleculens-go-worker:candidate worker --kinds orbital,electrostatics --artifacts /var/go-artifacts --python /opt/conda/bin/python --python-path /app/src
+          docker run -d --name qualified-short-worker --network host --memory 768m --cpus 1 --pids-limit 128 --init -e DATABASE_URL -e "ENGINE_BUILD=$short_image_id" -v "$PWD/var/ci-artifacts:/var/go-artifacts" moleculens-go-worker-short:candidate worker --kinds conformer,nomenclature --warm --artifacts /var/go-artifacts --python-path /app/src --conformer-timeout 45s --nomenclature-timeout 8s
+          docker run -d --name qualified-api --network host --memory 512m -e DATABASE_URL -v "$PWD/var/ci-artifacts:/var/go-artifacts:ro" -v "$PWD/var/ci-legacy:/var/legacy-artifacts:ro" moleculens-go-api:candidate api --artifacts /var/go-artifacts --legacy-artifacts /var/legacy-artifacts --rate-submit-rpm 0 --rate-read-rpm 0
           for attempt in $(seq 1 30); do
             if curl -fsS http://127.0.0.1:8000/ready; then exit 0; fi
             sleep 1
@@ -53,6 +58,7 @@ jobs:
         run: |
           uv run pytest tests/integration/test_legacy_postgres.py -q
           python3 scripts/qualify_go_service.py --url http://127.0.0.1:8000 --output build/native-http.json
+          curl -fsS http://127.0.0.1:8000/metrics | grep -q "moleculens_http_requests_total"
           docker run --rm --memory 3g --cpus 2 -v "$PWD/scripts:/scripts:ro" --entrypoint /opt/conda/bin/python moleculens-engine:qualified /scripts/qualify_native_xtb.py > build/xtb-translation.json
           uv run python scripts/qualify_crash_recovery.py --url http://127.0.0.1:8000 --docker-context default --worker qualified-worker --output build/crash-recovery.json
           uv run python -m moleculens.compute.nomenclature_benchmark benchmarks/nomenclature_corpus.json --verify-opsin --enforce --output build/naming-opsin.json
@@ -61,9 +67,10 @@ jobs:
         run: |
           mkdir -p build
           docker logs qualified-worker > build/worker.log 2>&1 || true
+          docker logs qualified-short-worker > build/short-worker.log 2>&1 || true
           docker logs qualified-api > build/api.log 2>&1 || true
-          docker rm -f qualified-worker qualified-api || true
-      - uses: actions/upload-artifact@v4
+          docker rm -f qualified-worker qualified-short-worker qualified-api || true
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: qualification-receipts

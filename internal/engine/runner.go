@@ -42,6 +42,7 @@ type Runner struct {
 	Build        string
 	Path         string
 	Timeout      time.Duration
+	KindTimeouts map[string]time.Duration
 	Kinds        []string
 	AttemptDisk  int64
 	Psi4Threads  int
@@ -49,6 +50,58 @@ type Runner struct {
 	Provenance   map[string]string
 	Warm         bool
 	Notifier     *store.Notifier
+}
+
+func (r Runner) timeoutFor(kind string) time.Duration {
+	if d := r.KindTimeouts[kind]; d > 0 {
+		return d
+	}
+	switch kind {
+	case "nomenclature":
+		return 8 * time.Second
+	case "conformer":
+		if r.Timeout > 0 && r.Timeout < 45*time.Second {
+			return r.Timeout
+		}
+		return 45 * time.Second
+	case "electrostatics":
+		if r.Timeout > 0 && r.Timeout < 15*time.Minute {
+			return r.Timeout
+		}
+		return 15 * time.Minute
+	default:
+		if r.Timeout > 0 {
+			return r.Timeout
+		}
+		return 5 * time.Minute
+	}
+}
+
+func requiredCapabilities(selected map[string]string) []string {
+	need := map[string]bool{}
+	for kind := range selected {
+		switch kind {
+		case "orbital":
+			need["psi4"] = true
+			need["rdkit"] = true
+		case "electrostatics":
+			need["rdkit"] = true
+			need["xtb"] = true
+		case "conformer":
+			need["rdkit"] = true
+		case "nomenclature":
+			need["rdkit"] = true
+			need["openclatura"] = true
+			need["java"] = true
+		}
+	}
+	var out []string
+	for _, key := range []string{"psi4", "rdkit", "openclatura", "java", "xtb"} {
+		if need[key] {
+			out = append(out, key)
+		}
+	}
+	return out
 }
 
 func (r Runner) attemptDisk() int64 {
@@ -251,13 +304,7 @@ func (r Runner) executeAttempt(ctx context.Context, req *contract.Request, token
 			return nil, err
 		}
 	}
-	deadline := r.Timeout
-	if deadline <= 0 {
-		deadline = 5 * time.Minute
-	}
-	if req.Kind == "nomenclature" {
-		deadline = 8 * time.Second
-	}
+	deadline := r.timeoutFor(req.Kind)
 	ctx, cancel := context.WithTimeout(ctx, deadline)
 	defer cancel()
 	if warm != nil {
@@ -325,7 +372,7 @@ func (r Runner) Worker(ctx context.Context, s *store.Store, lease time.Duration)
 	if err = json.Unmarshal(caps, &capmap); err != nil {
 		return err
 	}
-	for _, key := range []string{"psi4", "rdkit", "openclatura", "java", "xtb"} {
+	for _, key := range requiredCapabilities(selected) {
 		if capmap[key] == "" || capmap[key] == "unavailable" {
 			return fmt.Errorf("required chemistry capability missing: %s", key)
 		}

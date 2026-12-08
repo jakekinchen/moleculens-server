@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/jakekinchen/moleculens-server/internal/contract"
+	"github.com/jakekinchen/moleculens-server/internal/store"
 )
 
 func TestManifestIntegrityAndRequiredPayload(t *testing.T) {
@@ -316,5 +317,91 @@ for raw in sys.stdin:
 	}
 	if m3.Provenance["pid"] == m1.Provenance["pid"] {
 		t.Fatalf("expected new PID after timeout kill, still got %q", m3.Provenance["pid"])
+	}
+}
+
+func TestPerKindTimeoutsAndCapabilities(t *testing.T) {
+	r := Runner{Timeout: 2 * time.Hour}
+	if got := r.timeoutFor("orbital"); got != 2*time.Hour {
+		t.Fatalf("orbital timeout = %v, want 2h", got)
+	}
+	if got := r.timeoutFor("conformer"); got != 45*time.Second {
+		t.Fatalf("conformer default timeout = %v, want 45s", got)
+	}
+	if got := r.timeoutFor("nomenclature"); got != 8*time.Second {
+		t.Fatalf("nomenclature default timeout = %v, want 8s", got)
+	}
+	if got := r.timeoutFor("electrostatics"); got != 15*time.Minute {
+		t.Fatalf("electrostatics default timeout = %v, want 15m", got)
+	}
+	r.KindTimeouts = map[string]time.Duration{"conformer": 30 * time.Second}
+	if got := r.timeoutFor("conformer"); got != 30*time.Second {
+		t.Fatalf("conformer override timeout = %v, want 30s", got)
+	}
+
+	shortCaps := requiredCapabilities(map[string]string{"conformer": "v", "nomenclature": "v"})
+	if strings.Join(shortCaps, ",") != "rdkit,openclatura,java" {
+		t.Fatalf("unexpected short capabilities: %v", shortCaps)
+	}
+	qmCaps := requiredCapabilities(map[string]string{"orbital": "v", "electrostatics": "v"})
+	if strings.Join(qmCaps, ",") != "psi4,rdkit,xtb" {
+		t.Fatalf("unexpected qm capabilities: %v", qmCaps)
+	}
+}
+
+type fakeEvictStore struct {
+	jobs        []*store.Job
+	unavailable []string
+}
+
+func (f *fakeEvictStore) HeldAttempts(context.Context) (map[string]bool, error) {
+	return map[string]bool{}, nil
+}
+func (f *fakeEvictStore) IsAttemptHeld(context.Context, string, string) (bool, error) {
+	return false, nil
+}
+func (f *fakeEvictStore) ColdAvailableJobs(context.Context, time.Duration, int) ([]*store.Job, error) {
+	return f.jobs, nil
+}
+func (f *fakeEvictStore) Unavailable(_ context.Context, j *store.Job) error {
+	f.unavailable = append(f.unavailable, j.ID)
+	return nil
+}
+
+func TestEvictColdMarksUnavailableAndRespectsPublicationUncertain(t *testing.T) {
+	root := t.TempDir()
+	k1, t1 := strings.Repeat("1", 64), strings.Repeat("a", 32)
+	k2, t2 := strings.Repeat("2", 64), strings.Repeat("b", 32)
+	p1 := filepath.Join(root, k1, t1)
+	p2 := filepath.Join(root, k2, t2)
+	if err := os.MkdirAll(p1, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(p2, 0700); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(p1, "response.json"), []byte("cold"), 0600)
+	os.WriteFile(filepath.Join(p2, "publication-uncertain"), []byte("uncertain"), 0600)
+
+	fs := &fakeEvictStore{
+		jobs: []*store.Job{
+			{ID: "g_cold", Key: k1, Token: &t1},
+			{ID: "g_uncertain", Key: k2, Token: &t2},
+		},
+	}
+	// Request an impossible free target (1 EiB) so eviction runs against the test dir.
+	evicted, err := EvictCold(context.Background(), fs, root, 1<<60, time.Hour, false)
+	if err != nil || len(evicted) != 1 || evicted[0] != k1+"/"+t1 || len(fs.unavailable) != 0 {
+		t.Fatalf("dry-run eviction mismatch: evicted=%v unavail=%v err=%v", evicted, fs.unavailable, err)
+	}
+	evicted, err = EvictCold(context.Background(), fs, root, 1<<60, time.Hour, true)
+	if err != nil || len(evicted) != 1 || len(fs.unavailable) != 1 || fs.unavailable[0] != "g_cold" {
+		t.Fatalf("apply eviction mismatch: evicted=%v unavail=%v err=%v", evicted, fs.unavailable, err)
+	}
+	if _, statErr := os.Stat(p1); !os.IsNotExist(statErr) {
+		t.Fatalf("cold artifact dir was not removed: %v", statErr)
+	}
+	if _, statErr := os.Stat(p2); statErr != nil {
+		t.Fatalf("publication-uncertain dir was improperly removed: %v", statErr)
 	}
 }

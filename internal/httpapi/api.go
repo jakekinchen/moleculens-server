@@ -2,6 +2,9 @@ package httpapi
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -10,6 +13,8 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime/debug"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -31,10 +36,12 @@ var errReadCapacity = errors.New("result read capacity reached")
 type JobStore interface {
 	Ready(ctx context.Context, versions string) error
 	Counts(ctx context.Context) (store.JobCounts, error)
+	ActiveWorkers(ctx context.Context) (int, error)
 	Admit(ctx context.Context, kind, key string, request []byte, limit int) (*store.Job, bool, error)
 	Get(ctx context.Context, id, kind string) (*store.Job, error)
 	Cached(ctx context.Context, key, kind string) (*store.Job, error)
 	Unavailable(ctx context.Context, j *store.Job) error
+	TouchAccess(ctx context.Context, id string) error
 	Legacy(ctx context.Context, id, kind string) (*store.LegacyJob, error)
 	LegacyArtifacts(ctx context.Context, key, kind string) ([]string, map[string]any, error)
 }
@@ -48,10 +55,58 @@ type API struct {
 	Quiesced              bool
 	MaxConcurrentRequests int
 	MaxConcurrentReads    int
+	AdmissionToken        string
+	SubmitRatePerMin      float64
+	SubmitBurst           int
+	ReadRatePerMin        float64
+	ReadBurst             int
 
-	initOnce  sync.Once
-	reqSlots  chan struct{}
-	readSlots chan struct{}
+	initOnce      sync.Once
+	reqSlots      chan struct{}
+	readSlots     chan struct{}
+	touchSlots    chan struct{}
+	submitLimiter *ipRateLimiter
+	readLimiter   *ipRateLimiter
+	metrics       *metricsRegistry
+}
+
+type errorDetail struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+type errorEnvelope struct {
+	Detail errorDetail `json:"detail"`
+}
+
+type liveResponse struct {
+	Status string `json:"status"`
+}
+
+type healthResponse struct {
+	Status   string `json:"status"`
+	Version  string `json:"version"`
+	Database bool   `json:"database"`
+	CacheDir bool   `json:"cacheDir"`
+}
+
+type cacheMetricsResponse struct {
+	Scope   string `json:"scope"`
+	Pending int    `json:"pending"`
+	Running int    `json:"running"`
+	Done    int    `json:"done"`
+	Error   int    `json:"error"`
+}
+
+type standardJobResponse struct {
+	JobID         string          `json:"jobId"`
+	CacheKey      string          `json:"cacheKey"`
+	Status        string          `json:"status"`
+	Cached        bool            `json:"cached"`
+	CreatedAt     time.Time       `json:"createdAt"`
+	ErrorMessage  *string         `json:"errorMessage"`
+	ComputeTimeMs *float64        `json:"computeTimeMs,omitempty"`
+	Result        json.RawMessage `json:"result,omitempty"`
 }
 
 func (a *API) init() {
@@ -66,6 +121,10 @@ func (a *API) init() {
 		}
 		a.reqSlots = make(chan struct{}, reqLimit)
 		a.readSlots = make(chan struct{}, readLimit)
+		a.touchSlots = make(chan struct{}, 16)
+		a.submitLimiter = newIPRateLimiter(a.SubmitRatePerMin, a.SubmitBurst)
+		a.readLimiter = newIPRateLimiter(a.ReadRatePerMin, a.ReadBurst)
+		a.metrics = newMetricsRegistry()
 	})
 }
 
@@ -76,6 +135,24 @@ func (a *API) acquireRead() (func(), error) {
 		return func() { <-a.readSlots }, nil
 	default:
 		return nil, errReadCapacity
+	}
+}
+
+func (a *API) touchAccessAsync(id string) {
+	if id == "" || a.Store == nil {
+		return
+	}
+	select {
+	case a.touchSlots <- struct{}{}:
+		go func() {
+			defer func() { <-a.touchSlots }()
+			c, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			if err := a.Store.TouchAccess(c, id); err != nil {
+				slog.Debug("touch access failed", "job", id, "error", err)
+			}
+		}()
+	default:
 	}
 }
 
@@ -113,7 +190,7 @@ func write(w http.ResponseWriter, status int, v any) {
 }
 
 func failure(w http.ResponseWriter, status int, code, msg string) {
-	write(w, status, map[string]any{"detail": map[string]string{"code": code, "message": msg}})
+	write(w, status, errorEnvelope{Detail: errorDetail{Code: code, Message: msg}})
 }
 
 func resultFailure(w http.ResponseWriter, err error, unavailable string) {
@@ -141,14 +218,46 @@ func (a *API) allowedOrigin(origin string) (string, bool) {
 	return "", false
 }
 
+func sanitizeRequestID(raw string) string {
+	s := strings.TrimSpace(raw)
+	if len(s) > 0 && len(s) <= 64 {
+		valid := true
+		for _, c := range s {
+			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c == '.') {
+				valid = false
+				break
+			}
+		}
+		if valid {
+			return s
+		}
+	}
+	b := make([]byte, 8)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+func (a *API) checkAdmissionAuth(r *http.Request) bool {
+	if a.AdmissionToken == "" {
+		return true
+	}
+	auth := r.Header.Get("Authorization")
+	const prefix = "Bearer "
+	if !strings.HasPrefix(auth, prefix) {
+		return false
+	}
+	given := auth[len(prefix):]
+	return subtle.ConstantTimeCompare([]byte(given), []byte(a.AdmissionToken)) == 1
+}
+
 func (a *API) Handler() http.Handler {
 	a.init()
 
-	// Health and readiness probes stay outside the request concurrency cap so
-	// busy compute traffic never causes false liveness/readiness failures.
+	// Health and readiness probes stay outside the request concurrency cap and
+	// rate limiters so busy compute traffic never causes false probe failures.
 	probeMux := http.NewServeMux()
 	probeMux.HandleFunc("GET /live", func(w http.ResponseWriter, r *http.Request) {
-		write(w, 200, map[string]any{"status": "alive"})
+		write(w, 200, liveResponse{Status: "alive"})
 	})
 	health := func(w http.ResponseWriter, r *http.Request) {
 		c, cancel := context.WithTimeout(r.Context(), 3*time.Second)
@@ -163,7 +272,7 @@ func (a *API) Handler() http.Handler {
 			failure(w, 503, "not_ready", "No ready chemistry worker or database unavailable")
 			return
 		}
-		write(w, 200, map[string]any{"status": "healthy", "version": "go-2", "database": true, "cacheDir": true})
+		write(w, 200, healthResponse{Status: "healthy", Version: "go-2", Database: true, CacheDir: true})
 	}
 	probeMux.HandleFunc("GET /health", health)
 	probeMux.HandleFunc("GET /ready", health)
@@ -184,16 +293,42 @@ func (a *API) Handler() http.Handler {
 			failure(w, 503, "database_unavailable", "Metrics unavailable")
 			return
 		}
-		write(w, 200, map[string]any{
-			"scope":   "durable_jobs",
-			"pending": counts.Pending,
-			"running": counts.Running,
-			"done":    counts.Done,
-			"error":   counts.Error,
+		write(w, 200, cacheMetricsResponse{
+			Scope:   "durable_jobs",
+			Pending: counts.Pending,
+			Running: counts.Running,
+			Done:    counts.Done,
+			Error:   counts.Error,
 		})
+	})
+	apiMux.HandleFunc("GET /metrics", func(w http.ResponseWriter, r *http.Request) {
+		c, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+		defer cancel()
+		counts, cErr := a.Store.Counts(c)
+		active, wErr := a.Store.ActiveWorkers(c)
+		freeBytes, totalBytes, dErr := engine.SpaceStats(a.Root)
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
+		a.metrics.writePrometheus(w, counts.Pending, counts.Running, counts.Done, counts.Error, active, cErr == nil && wErr == nil, freeBytes, totalBytes, dErr == nil)
 	})
 
 	guardedAPI := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			if ok, retry := a.submitLimiter.Allow(clientIP(r)); !ok {
+				a.metrics.recordRateLimit("submit")
+				w.Header().Set("Retry-After", strconv.Itoa(retry))
+				failure(w, 429, "rate_limited", "Submission rate limit exceeded")
+				return
+			}
+		} else if !strings.HasPrefix(r.URL.Path, "/metrics") {
+			if ok, retry := a.readLimiter.Allow(clientIP(r)); !ok {
+				a.metrics.recordRateLimit("read")
+				w.Header().Set("Retry-After", strconv.Itoa(retry))
+				failure(w, 429, "rate_limited", "Request rate limit exceeded")
+				return
+			}
+		}
 		select {
 		case a.reqSlots <- struct{}{}:
 			defer func() { <-a.reqSlots }()
@@ -209,41 +344,62 @@ func (a *API) Handler() http.Handler {
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
+		reqID := sanitizeRequestID(r.Header.Get("X-Request-Id"))
 		rec := &statusRecorder{ResponseWriter: w}
+		rec.Header().Set("X-Request-Id", reqID)
 		if len(a.Origins) > 0 {
 			rec.Header().Add("Vary", "Origin")
 		}
 		if matched, ok := a.allowedOrigin(r.Header.Get("Origin")); ok {
 			rec.Header().Set("Access-Control-Allow-Origin", matched)
 			rec.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-			rec.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+			allowHeaders := "Content-Type, X-Request-Id"
+			if a.AdmissionToken != "" {
+				allowHeaders += ", Authorization"
+			}
+			rec.Header().Set("Access-Control-Allow-Headers", allowHeaders)
 		}
 		if r.Method == http.MethodOptions {
 			rec.WriteHeader(http.StatusNoContent)
 			return
 		}
-		probeMux.ServeHTTP(rec, r)
-		status := rec.status
-		if status == 0 {
-			status = http.StatusOK
-		}
-		if r.URL.Path != "/live" || status >= 400 {
-			level := slog.LevelInfo
-			if status >= 500 {
-				level = slog.LevelWarn
+		defer func() {
+			if pv := recover(); pv != nil {
+				slog.Error("HTTP handler panic", "requestId", reqID, "method", r.Method, "path", r.URL.Path, "panic", pv, "stack", string(debug.Stack()))
+				if rec.status == 0 {
+					failure(rec, http.StatusInternalServerError, "internal_error", "Internal server error")
+				}
 			}
-			slog.Log(r.Context(), level, "http request",
-				"method", r.Method,
-				"path", r.URL.Path,
-				"status", status,
-				"bytes", rec.bytes,
-				"durationMs", time.Since(start).Milliseconds(),
-			)
-		}
+			status := rec.status
+			if status == 0 {
+				status = http.StatusOK
+			}
+			dur := time.Since(start)
+			a.metrics.observeRequest(r.Method, normalizeRoute(r.URL.Path), status, dur)
+			if r.URL.Path != "/live" || status >= 400 {
+				level := slog.LevelInfo
+				if status >= 500 {
+					level = slog.LevelWarn
+				}
+				slog.Log(r.Context(), level, "http request",
+					"requestId", reqID,
+					"method", r.Method,
+					"path", r.URL.Path,
+					"status", status,
+					"bytes", rec.bytes,
+					"durationMs", dur.Milliseconds(),
+				)
+			}
+		}()
+		probeMux.ServeHTTP(rec, r)
 	})
 }
 
 func (a *API) submit(w http.ResponseWriter, r *http.Request, kind string) {
+	if !a.checkAdmissionAuth(r) {
+		failure(w, 401, "unauthorized", "Valid admission credentials required")
+		return
+	}
 	if a.Quiesced {
 		failure(w, 503, "quiesced", "Admission is stopped for maintenance")
 		return
@@ -314,9 +470,12 @@ func (a *API) submit(w http.ResponseWriter, r *http.Request, kind string) {
 				continue
 			}
 			cachedPayload, cachedManifest = p, m
+			a.touchAccessAsync(j.ID)
 		}
 		break
 	}
+	a.metrics.recordCache(kind, cached)
+
 	wait := time.Duration(req.WaitMS) * time.Millisecond
 	if kind == "nomenclature" {
 		wait = 9 * time.Second
@@ -472,7 +631,7 @@ func (a *API) payload(j *store.Job) ([]byte, *engine.Manifest, error) {
 	if j.Token == nil || m.Key != j.Key || m.Token != *j.Token {
 		return nil, nil, errors.New("manifest pointer mismatch")
 	}
-	p, err := engine.Load(filepath.Join(a.Root, j.Key, *j.Token), &m)
+	p, err := engine.LoadPayload(filepath.Join(a.Root, j.Key, *j.Token), &m)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -492,38 +651,65 @@ func (a *API) respond(w http.ResponseWriter, r *http.Request, j *store.Job, cach
 	if j.State == "error" {
 		publicError = formatPublicError(j.Error)
 	}
-	response := map[string]any{"jobId": j.ID, "cacheKey": j.Key, "status": status, "cached": cached, "createdAt": j.Created, "errorMessage": publicError}
-	if j.State == "done" {
-		p, m := preloaded, preManifest
-		if p == nil || m == nil {
-			var e error
-			p, m, e = a.payload(j)
-			if e != nil {
-				if !errors.Is(e, errReadCapacity) {
-					slog.Warn("completed job artifacts unavailable; invalidating cache pointer", "job", j.ID, "key", j.Key, "error", e)
-					if markErr := a.Store.Unavailable(r.Context(), j); markErr != nil {
-						slog.Error("failed marking job unavailable", "job", j.ID, "error", markErr)
-					}
-				}
-				resultFailure(w, e, "Job completed but its artifacts are unavailable")
-				return
-			}
-		}
-		response["computeTimeMs"] = m.ElapsedMS
-		if j.Kind == "conformer" {
-			var fields map[string]any
-			if json.Unmarshal(p, &fields) != nil {
-				failure(w, 503, "result_unavailable", "Invalid result")
-				return
-			}
-			for k, v := range fields {
-				response[k] = v
-			}
-		} else {
-			response["result"] = json.RawMessage(p)
-		}
+	if j.State != "done" {
+		write(w, 200, standardJobResponse{
+			JobID:        j.ID,
+			CacheKey:     j.Key,
+			Status:       status,
+			Cached:       cached,
+			CreatedAt:    j.Created,
+			ErrorMessage: publicError,
+		})
+		return
 	}
-	write(w, 200, response)
+	p, m := preloaded, preManifest
+	if p == nil || m == nil {
+		var e error
+		p, m, e = a.payload(j)
+		if e != nil {
+			if !errors.Is(e, errReadCapacity) {
+				slog.Warn("completed job artifacts unavailable; invalidating cache pointer", "job", j.ID, "key", j.Key, "error", e)
+				if markErr := a.Store.Unavailable(r.Context(), j); markErr != nil {
+					slog.Error("failed marking job unavailable", "job", j.ID, "error", markErr)
+				}
+			}
+			resultFailure(w, e, "Job completed but its artifacts are unavailable")
+			return
+		}
+		a.touchAccessAsync(j.ID)
+	}
+	if j.Kind == "conformer" {
+		response := map[string]any{
+			"jobId":         j.ID,
+			"cacheKey":      j.Key,
+			"status":        status,
+			"cached":        cached,
+			"createdAt":     j.Created,
+			"errorMessage":  publicError,
+			"computeTimeMs": m.ElapsedMS,
+		}
+		var fields map[string]any
+		if json.Unmarshal(p, &fields) != nil {
+			failure(w, 503, "result_unavailable", "Invalid result")
+			return
+		}
+		for k, v := range fields {
+			response[k] = v
+		}
+		write(w, 200, response)
+		return
+	}
+	elapsed := m.ElapsedMS
+	write(w, 200, standardJobResponse{
+		JobID:         j.ID,
+		CacheKey:      j.Key,
+		Status:        status,
+		Cached:        cached,
+		CreatedAt:     j.Created,
+		ErrorMessage:  publicError,
+		ComputeTimeMs: &elapsed,
+		Result:        json.RawMessage(p),
+	})
 }
 
 func (a *API) get(w http.ResponseWriter, r *http.Request, kind string) {
@@ -547,6 +733,16 @@ func (a *API) get(w http.ResponseWriter, r *http.Request, kind string) {
 
 func safeSegment(s string) bool {
 	return s != "" && s != "." && s != ".." && filepath.Base(s) == s && !strings.ContainsAny(s, "/\\")
+}
+
+func etagMatches(header, quoted string) bool {
+	for _, part := range strings.Split(header, ",") {
+		p := strings.TrimSpace(part)
+		if p == "*" || p == quoted || strings.TrimPrefix(p, "W/") == quoted {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *API) artifact(w http.ResponseWriter, r *http.Request, kind string) {
@@ -574,6 +770,16 @@ func (a *API) artifact(w http.ResponseWriter, r *http.Request, kind string) {
 			failure(w, 404, "not_found", "Artifact not found")
 			return
 		}
+		if target.SHA256 != "" {
+			quoted := `"` + target.SHA256 + `"`
+			if etagMatches(r.Header.Get("If-None-Match"), quoted) {
+				w.Header().Set("ETag", quoted)
+				w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+				a.touchAccessAsync(j.ID)
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+		}
 		release, err := a.acquireRead()
 		if err != nil {
 			resultFailure(w, err, "Artifact unavailable")
@@ -587,7 +793,8 @@ func (a *API) artifact(w http.ResponseWriter, r *http.Request, kind string) {
 			resultFailure(w, verifyErr, "Artifact unavailable")
 			return
 		}
-		serveArtifact(w, r, filepath.Join(dir, name))
+		a.touchAccessAsync(j.ID)
+		serveArtifact(w, r, filepath.Join(dir, name), target.SHA256)
 		return
 	}
 	if !errors.Is(e, pgx.ErrNoRows) {
@@ -615,7 +822,7 @@ func (a *API) artifact(w http.ResponseWriter, r *http.Request, kind string) {
 			path := filepath.Join(a.LegacyRoot, key, dir, name)
 			info, err := os.Lstat(path)
 			if err == nil && info.Mode().IsRegular() {
-				serveArtifact(w, r, path)
+				serveArtifact(w, r, path, "")
 				return
 			}
 		}
@@ -623,7 +830,7 @@ func (a *API) artifact(w http.ResponseWriter, r *http.Request, kind string) {
 	failure(w, 404, "not_found", "Artifact not found")
 }
 
-func serveArtifact(w http.ResponseWriter, r *http.Request, path string) {
+func serveArtifact(w http.ResponseWriter, r *http.Request, path, sha256Hex string) {
 	// Extend per-response write deadline for large scientific files (e.g. .cube)
 	// so slow clients are not cut off by the shorter JSON WriteTimeout.
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(5 * time.Minute))
@@ -636,6 +843,10 @@ func serveArtifact(w http.ResponseWriter, r *http.Request, path string) {
 	}
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": filepath.Base(path)}))
+	if sha256Hex != "" {
+		w.Header().Set("ETag", `"`+sha256Hex+`"`)
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	}
 	http.ServeFile(w, r, path)
 }
 
