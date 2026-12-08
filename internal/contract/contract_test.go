@@ -102,3 +102,47 @@ func TestIndependentFrozenDescriptors(t *testing.T) {
 		}
 	}
 }
+
+func syntheticSDF(atoms int) string {
+	var b strings.Builder
+	b.WriteString("title\n  test\n\n")
+	b.WriteString(strings.Repeat(" ", 3-len(itoa(atoms))))
+	b.WriteString(itoa(atoms))
+	b.WriteString("  0  0  0  0  0  0  0  0  0999 V2000\n")
+	for i := 0; i < atoms; i++ {
+		b.WriteString("    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0\n")
+	}
+	b.WriteString("M  END\n")
+	return b.String()
+}
+
+func itoa(n int) string {
+	b, _ := json.Marshal(n)
+	return string(b)
+}
+
+func TestPerKindAtomLimits(t *testing.T) {
+	sdf151 := syntheticSDF(151)
+	if _, err := Normalize("orbital", []byte(`{"sdfContent":`+string(mustJSONBytes(sdf151))+`}`)); err == nil || strings.HasPrefix(err.Error(), "SDF:") {
+		t.Fatalf("expected non-SDF cost limit error for 151-atom orbital, got %v", err)
+	}
+	if _, err := Normalize("conformer", []byte(`{"molblock2d":`+string(mustJSONBytes(sdf151))+`,"geomVersion":"v1"}`)); err != nil {
+		t.Fatalf("151-atom conformer should be accepted, got %v", err)
+	}
+	sdf301 := syntheticSDF(301)
+	if _, err := Normalize("conformer", []byte(`{"molblock2d":`+string(mustJSONBytes(sdf301))+`,"geomVersion":"v1"}`)); err == nil || strings.HasPrefix(err.Error(), "SDF:") {
+		t.Fatalf("expected cost limit error for 301-atom conformer, got %v", err)
+	}
+	// Structural ValidateSDF still allows historical/legacy SDFs up to 999 atoms.
+	if err := ValidateSDF(sdf301); err != nil {
+		t.Fatalf("structural ValidateSDF rejected 301-atom legacy SDF: %v", err)
+	}
+}
+
+func mustJSONBytes(v any) []byte {
+	b, err := json.Marshal(v)
+	if err != nil {
+		panic(err)
+	}
+	return b
+}

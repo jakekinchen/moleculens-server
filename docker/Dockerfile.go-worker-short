@@ -1,0 +1,7 @@
+ARG ENGINE_SHORT_IMAGE=moleculens-engine-short:qualified
+FROM ${ENGINE_SHORT_IMAGE}
+COPY build/moleculens-linux /usr/local/bin/moleculens
+ENV GOMEMLIMIT=128MiB ENGINE_PYTHON=/usr/local/bin/python ENGINE_PYTHONPATH=/app/src
+USER 65532:65532
+ENTRYPOINT ["/usr/local/bin/moleculens"]
+CMD ["worker", "--kinds", "conformer,nomenclature", "--warm", "--artifacts", "/var/go-artifacts"]

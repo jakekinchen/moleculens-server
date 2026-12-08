@@ -3,7 +3,7 @@
 ARG ENGINE_IMAGE=moleculens-engine:qualified
 FROM ${ENGINE_IMAGE}
 COPY build/moleculens-linux /usr/local/bin/moleculens
-ENV GOMEMLIMIT=256MiB
+ENV GOMEMLIMIT=256MiB ENGINE_PYTHON=/opt/conda/bin/python ENGINE_PYTHONPATH=/app/src
 USER 65532:65532
 ENTRYPOINT ["/usr/local/bin/moleculens"]
 CMD ["worker", "--artifacts", "/var/go-artifacts", "--python", "/opt/conda/bin/python", "--python-path", "/app/src"]

@@ -73,6 +73,7 @@ services:
     environment:
       DATABASE_URL: ${DATABASE_URL:?set encoded PostgreSQL URL on the private network}
       ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost:3000}
+      ADMISSION_TOKEN: ${ADMISSION_TOKEN:-}
     volumes: [artifacts:/var/go-artifacts:ro, legacy:/var/legacy-artifacts:ro]
     mem_limit: 512m
     cpus: 0.25
@@ -81,7 +82,7 @@ services:
   chemistry:
     <<: *app
     image: ${MOLECULENS_WORKER_IMAGE:?set immutable worker image}
-    command: [worker, --kinds, 'orbital,electrostatics', --artifacts, /var/go-artifacts, --python, /opt/conda/bin/python, --python-path, /app/src, --timeout, 2h, --attempt-disk-mib, '8192', --lease, 30s]
+    command: [worker, --kinds, 'orbital,electrostatics', --artifacts, /var/go-artifacts, --python, /opt/conda/bin/python, --python-path, /app/src, --timeout, 2h, --electrostatics-timeout, 15m, --attempt-disk-mib, '8192', --lease, 30s]
     environment:
       DATABASE_URL: ${DATABASE_URL:?set encoded PostgreSQL URL on the private network}
       ENGINE_BUILD: ${MOLECULENS_WORKER_IMAGE:?set immutable worker image}
@@ -94,11 +95,11 @@ services:
     stop_grace_period: 20s
   short:
     <<: *app
-    image: ${MOLECULENS_WORKER_IMAGE:?set immutable worker image}
-    command: [worker, --kinds, 'conformer,nomenclature', --warm, --artifacts, /var/go-artifacts, --python, /opt/conda/bin/python, --python-path, /app/src, --timeout, 2h, --attempt-disk-mib, '1024', --lease, 30s]
+    image: ${MOLECULENS_SHORT_WORKER_IMAGE:-${MOLECULENS_WORKER_IMAGE:?set immutable worker image}}
+    command: [worker, --kinds, 'conformer,nomenclature', --warm, --artifacts, /var/go-artifacts, --python-path, /app/src, --timeout, 2m, --conformer-timeout, 45s, --nomenclature-timeout, 8s, --attempt-disk-mib, '1024', --lease, 30s]
     environment:
       DATABASE_URL: ${DATABASE_URL:?set encoded PostgreSQL URL on the private network}
-      ENGINE_BUILD: ${MOLECULENS_WORKER_IMAGE:?set immutable worker image}
+      ENGINE_BUILD: ${MOLECULENS_SHORT_WORKER_IMAGE:-${MOLECULENS_WORKER_IMAGE:?set immutable worker image}}
       GOMEMLIMIT: 128MiB
     volumes: [artifacts:/var/go-artifacts]
     init: true

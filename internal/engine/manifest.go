@@ -27,6 +27,7 @@ type File struct {
 	Size   int64  `json:"size"`
 	SHA256 string `json:"sha256"`
 }
+
 type Manifest struct {
 	Protocol      int               `json:"protocol"`
 	Kind          string            `json:"kind"`
@@ -40,9 +41,88 @@ type Manifest struct {
 	ElapsedMS     float64           `json:"elapsedMs"`
 }
 
+type meshPayload struct {
+	VertexCount   *float64 `json:"vertexCount"`
+	TriangleCount *float64 `json:"triangleCount"`
+	Vertices      *string  `json:"vertices"`
+	Normals       *string  `json:"normals"`
+	Indices       *string  `json:"indices"`
+	Potential     *string  `json:"potential"`
+}
+
+type orbitalMetaPayload struct {
+	Method              *string  `json:"method"`
+	Basis               *string  `json:"basis"`
+	GridSpacingAngstrom *float64 `json:"gridSpacingAngstrom"`
+	Charge              *float64 `json:"charge"`
+	Multiplicity        *float64 `json:"multiplicity"`
+	DensityIsovalue     *float64 `json:"densityIsovalue"`
+}
+
+type orbitalEntryPayload struct {
+	Isovalue *float64         `json:"isovalue"`
+	EnergyEv *float64         `json:"energyEv"`
+	Positive *json.RawMessage `json:"positive"`
+	Negative *json.RawMessage `json:"negative"`
+}
+
+type orbitalPayload struct {
+	Meta     *orbitalMetaPayload            `json:"meta"`
+	Orbitals map[string]orbitalEntryPayload `json:"orbitals"`
+	Density  *json.RawMessage               `json:"density"`
+}
+
+type electrostaticsUnitsPayload struct {
+	Coords    *string `json:"coords"`
+	Potential *string `json:"potential"`
+}
+
+type electrostaticsSurfacePayload struct {
+	Mesh  *meshPayload                `json:"mesh"`
+	Units *electrostaticsUnitsPayload `json:"units"`
+}
+
+type dipolePayload struct {
+	OriginAngstrom []float64 `json:"originAngstrom"`
+	VectorDebye    []float64 `json:"vectorDebye"`
+	MagnitudeDebye *float64  `json:"magnitudeDebye"`
+	Convention     *string   `json:"convention"`
+}
+
+type electrostaticsMetaPayload struct {
+	Method          *string  `json:"method"`
+	MolecularCharge *float64 `json:"molecularCharge"`
+	Multiplicity    *float64 `json:"multiplicity"`
+}
+
+type electrostaticsPayload struct {
+	Surface *electrostaticsSurfacePayload `json:"surface"`
+	Dipole  *dipolePayload                `json:"dipole"`
+	Meta    *electrostaticsMetaPayload    `json:"meta"`
+}
+
+type conformerMetaPayload struct {
+	GeomVersion *string `json:"geomVersion"`
+	Method      *string `json:"method"`
+}
+
+type conformerPayload struct {
+	SDF3D    *string               `json:"sdf3d"`
+	Meta     *conformerMetaPayload `json:"meta"`
+	TimingMs map[string]any        `json:"timingMs"`
+}
+
+type nomenclaturePayload struct {
+	DisplayName *string           `json:"displayName"`
+	Source      *string           `json:"source"`
+	Verified    *bool             `json:"verified"`
+	Trace       []json.RawMessage `json:"trace"`
+}
+
 func validName(s string) bool {
 	return s != "" && s != "." && s != ".." && filepath.Base(s) == s && !strings.ContainsAny(s, "/\\")
 }
+
 func readBounded(path string, max int64) ([]byte, error) {
 	info, err := os.Lstat(path)
 	if err != nil {
@@ -93,14 +173,15 @@ func VerifyFile(root string, f File) error {
 	return nil
 }
 
-func Load(root string, m *Manifest) ([]byte, error) {
+func validateManifestFiles(m *Manifest) (*File, error) {
 	if len(m.Files) == 0 || len(m.Files) > 64 || m.Payload != "response.json" {
 		return nil, errors.New("invalid artifact manifest")
 	}
-	seen := map[string]bool{}
+	seen := make(map[string]bool, len(m.Files))
 	var total int64
-	var payload []byte
-	for _, f := range m.Files {
+	var payloadFile *File
+	for i := range m.Files {
+		f := &m.Files[i]
 		if !validName(f.Name) || seen[f.Name] || f.Size <= 0 {
 			return nil, errors.New("invalid artifact entry")
 		}
@@ -109,6 +190,43 @@ func Load(root string, m *Manifest) ([]byte, error) {
 			return nil, errors.New("artifact budget exceeded")
 		}
 		total += f.Size
+		if f.Name == m.Payload {
+			payloadFile = f
+		}
+	}
+	if payloadFile == nil {
+		return nil, errors.New("payload absent")
+	}
+	return payloadFile, nil
+}
+
+// LoadPayload verifies manifest invariants and integrity-checks ONLY the
+// JSON response payload (skipping large auxiliary files like .cube, which are
+// verified lazily on artifact download and eagerly on worker publication).
+func LoadPayload(root string, m *Manifest) ([]byte, error) {
+	f, err := validateManifestFiles(m)
+	if err != nil {
+		return nil, err
+	}
+	data, err := readBounded(filepath.Join(root, f.Name), MaxResult)
+	if err != nil {
+		return nil, err
+	}
+	h := sha256.Sum256(data)
+	if int64(len(data)) != f.Size || hex.EncodeToString(h[:]) != f.SHA256 {
+		return nil, errors.New("artifact integrity failure")
+	}
+	return data, nil
+}
+
+// Load verifies every file referenced by the manifest (used prior to sealing
+// and publication on the worker).
+func Load(root string, m *Manifest) ([]byte, error) {
+	if _, err := validateManifestFiles(m); err != nil {
+		return nil, err
+	}
+	var payload []byte
+	for _, f := range m.Files {
 		if f.Name != m.Payload {
 			if err := VerifyFile(root, f); err != nil {
 				return nil, err
@@ -130,6 +248,7 @@ func Load(root string, m *Manifest) ([]byte, error) {
 	}
 	return payload, nil
 }
+
 func Validate(root string, r *contract.Request, token string) (*Manifest, []byte, error) {
 	data, err := readBounded(filepath.Join(root, "manifest.json"), 128<<10)
 	if err != nil {
@@ -157,21 +276,16 @@ func Validate(root string, r *contract.Request, token string) (*Manifest, []byte
 	}
 	return &m, payload, nil
 }
+
 func finite(f float64) bool { return !math.IsInf(f, 0) && !math.IsNaN(f) }
-func obj(v any) (map[string]any, error) {
-	m, ok := v.(map[string]any)
-	if !ok {
-		return nil, errors.New("object required")
+
+func validCount(v *float64, name string, max int) (int, error) {
+	if v == nil || !finite(*v) || *v < 0 || *v > float64(max) || *v != math.Trunc(*v) {
+		return 0, fmt.Errorf("invalid %s", name)
 	}
-	return m, nil
+	return int(*v), nil
 }
-func count(m map[string]any, key string, max int) (int, error) {
-	f, ok := m[key].(float64)
-	if !ok || !finite(f) || f < 0 || f > float64(max) || f != math.Trunc(f) {
-		return 0, fmt.Errorf("invalid %s", key)
-	}
-	return int(f), nil
-}
+
 func buffer(v any, n int, isIndex bool, vertices int) error {
 	s, ok := v.(string)
 	if !ok || len(s) > MaxResult {
@@ -205,175 +319,218 @@ func buffer(v any, n int, isIndex bool, vertices int) error {
 	}
 	return nil
 }
-func mesh(v any, potential bool) error {
-	m, err := obj(v)
+
+func validateMesh(m *meshPayload, potential bool) error {
+	if m == nil {
+		return errors.New("object required")
+	}
+	nv, err := validCount(m.VertexCount, "vertexCount", 2_000_000)
 	if err != nil {
 		return err
 	}
-	nv, err := count(m, "vertexCount", 2_000_000)
-	if err != nil {
-		return err
-	}
-	nt, err := count(m, "triangleCount", 4_000_000)
+	nt, err := validCount(m.TriangleCount, "triangleCount", 4_000_000)
 	if err != nil {
 		return err
 	}
 	if nv == 0 || nt == 0 {
 		return errors.New("empty mesh must be explicit null")
 	}
-	for _, k := range []string{"vertices", "normals"} {
-		if err = buffer(m[k], nv*3, false, 0); err != nil {
-			return fmt.Errorf("%s: %w", k, err)
-		}
+	if m.Vertices == nil {
+		return errors.New("vertices: missing or oversized buffer")
 	}
-	if err = buffer(m["indices"], nt*3, true, nv); err != nil {
+	if err = buffer(*m.Vertices, nv*3, false, 0); err != nil {
+		return fmt.Errorf("vertices: %w", err)
+	}
+	if m.Normals == nil {
+		return errors.New("normals: missing or oversized buffer")
+	}
+	if err = buffer(*m.Normals, nv*3, false, 0); err != nil {
+		return fmt.Errorf("normals: %w", err)
+	}
+	if m.Indices == nil {
+		return errors.New("missing or oversized buffer")
+	}
+	if err = buffer(*m.Indices, nt*3, true, nv); err != nil {
 		return err
 	}
 	if potential {
-		return buffer(m["potential"], nv, false, 0)
+		if m.Potential == nil {
+			return errors.New("missing or oversized buffer")
+		}
+		return buffer(*m.Potential, nv, false, 0)
 	}
 	return nil
 }
-func vector(v any) error {
-	a, ok := v.([]any)
-	if !ok || len(a) != 3 {
+
+func validateNullableMesh(raw *json.RawMessage) error {
+	trimmed := bytes.TrimSpace(*raw)
+	if bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	var m meshPayload
+	if err := json.Unmarshal(trimmed, &m); err != nil {
+		return err
+	}
+	return validateMesh(&m, false)
+}
+
+func validateVector(v []float64) error {
+	if len(v) != 3 {
 		return errors.New("three vector components required")
 	}
-	for _, v := range a {
-		f, ok := v.(float64)
-		if !ok || !finite(f) {
+	for _, f := range v {
+		if !finite(f) {
 			return errors.New("invalid vector")
 		}
 	}
 	return nil
 }
+
+func matchStr(ptr *string, want any) bool {
+	s, ok := want.(string)
+	return ptr != nil && ok && *ptr == s
+}
+
+func matchFloat(ptr *float64, want any) bool {
+	f, ok := want.(float64)
+	return ptr != nil && ok && *ptr == f
+}
+
 func ValidatePayload(r *contract.Request, data []byte) error {
-	var p map[string]any
-	if err := json.Unmarshal(data, &p); err != nil {
-		return err
-	}
-	if len(p) == 0 {
+	if len(bytes.TrimSpace(data)) == 0 {
 		return errors.New("empty result")
 	}
 	switch r.Kind {
 	case "orbital":
-		meta, e := obj(p["meta"])
-		if e != nil {
-			return e
+		var p orbitalPayload
+		if err := json.Unmarshal(data, &p); err != nil {
+			return err
 		}
-		if meta["method"] != r.Params["method"] || meta["basis"] != r.Params["basis"] || meta["gridSpacingAngstrom"] != r.Params["gridSpacing"] || meta["charge"] != r.Params["charge"] || meta["multiplicity"] != r.Params["multiplicity"] || meta["densityIsovalue"] != r.Params["densityIsovalue"] {
+		if p.Meta == nil {
+			return errors.New("object required")
+		}
+		if !matchStr(p.Meta.Method, r.Params["method"]) ||
+			!matchStr(p.Meta.Basis, r.Params["basis"]) ||
+			!matchFloat(p.Meta.GridSpacingAngstrom, r.Params["gridSpacing"]) ||
+			!matchFloat(p.Meta.Charge, r.Params["charge"]) ||
+			!matchFloat(p.Meta.Multiplicity, r.Params["multiplicity"]) ||
+			!matchFloat(p.Meta.DensityIsovalue, r.Params["densityIsovalue"]) {
 			return errors.New("orbital metadata mismatch")
 		}
-		orbs, e := obj(p["orbitals"])
-		if e != nil {
-			return e
+		if p.Orbitals == nil {
+			return errors.New("object required")
 		}
-		for _, v := range r.Params["orbitals"].([]any) {
-			name := v.(string)
+		orbs, ok := r.Params["orbitals"].([]any)
+		if !ok {
+			return errors.New("invalid requested orbitals")
+		}
+		for _, v := range orbs {
+			name, ok := v.(string)
+			if !ok {
+				return errors.New("invalid requested orbital")
+			}
 			if name == "density" {
-				if _, exists := p["density"]; !exists {
+				if p.Density == nil {
 					return errors.New("density field missing")
 				}
-				if p["density"] != nil {
-					if e = mesh(p["density"], false); e != nil {
-						return e
-					}
+				if err := validateNullableMesh(p.Density); err != nil {
+					return err
 				}
 				continue
 			}
-			o, e := obj(orbs[name])
-			if e != nil {
+			o, exists := p.Orbitals[name]
+			if !exists {
 				return fmt.Errorf("requested orbital missing: %s", name)
 			}
-			if o["isovalue"] != r.Params["isovalue"] {
+			if !matchFloat(o.Isovalue, r.Params["isovalue"]) {
 				return errors.New("orbital isovalue mismatch")
 			}
-			energy, ok := o["energyEv"].(float64)
-			if !ok || !finite(energy) {
+			if o.EnergyEv == nil || !finite(*o.EnergyEv) {
 				return errors.New("orbital energy missing")
 			}
-			for _, sign := range []string{"positive", "negative"} {
-				m, exists := o[sign]
-				if !exists {
-					return errors.New("orbital lobe missing")
-				}
-				if m != nil {
-					if e = mesh(m, false); e != nil {
-						return e
-					}
-				}
+			if o.Positive == nil || o.Negative == nil {
+				return errors.New("orbital lobe missing")
+			}
+			if err := validateNullableMesh(o.Positive); err != nil {
+				return err
+			}
+			if err := validateNullableMesh(o.Negative); err != nil {
+				return err
 			}
 		}
 	case "electrostatics":
-		s, e := obj(p["surface"])
-		if e != nil {
-			return e
+		var p electrostaticsPayload
+		if err := json.Unmarshal(data, &p); err != nil {
+			return err
 		}
-		if e = mesh(s["mesh"], true); e != nil {
-			return e
+		if p.Surface == nil || p.Surface.Units == nil {
+			return errors.New("object required")
 		}
-		units, e := obj(s["units"])
-		if e != nil {
-			return e
+		if err := validateMesh(p.Surface.Mesh, true); err != nil {
+			return err
 		}
-		if units["coords"] != "angstrom" || units["potential"] != "kcal/mol/e" {
+		if !matchStr(p.Surface.Units.Coords, "angstrom") || !matchStr(p.Surface.Units.Potential, "kcal/mol/e") {
 			return errors.New("unsupported result units")
 		}
-		d, e := obj(p["dipole"])
-		if e != nil {
-			return e
+		if p.Dipole == nil {
+			return errors.New("object required")
 		}
-		for _, k := range []string{"originAngstrom", "vectorDebye"} {
-			if e = vector(d[k]); e != nil {
-				return e
-			}
+		if err := validateVector(p.Dipole.OriginAngstrom); err != nil {
+			return err
 		}
-		mag, ok := d["magnitudeDebye"].(float64)
-		if !ok || mag < 0 || !finite(mag) || d["convention"] != "physics" {
+		if err := validateVector(p.Dipole.VectorDebye); err != nil {
+			return err
+		}
+		if p.Dipole.MagnitudeDebye == nil || *p.Dipole.MagnitudeDebye < 0 || !finite(*p.Dipole.MagnitudeDebye) || !matchStr(p.Dipole.Convention, "physics") {
 			return errors.New("invalid dipole")
 		}
-		v := d["vectorDebye"].([]any)
-		sum := 0.
-		for _, x := range v {
-			sum += x.(float64) * x.(float64)
+		var sum float64
+		for _, x := range p.Dipole.VectorDebye {
+			sum += x * x
 		}
-		if math.Abs(math.Sqrt(sum)-mag) > 1e-5 {
+		if math.Abs(math.Sqrt(sum)-*p.Dipole.MagnitudeDebye) > 1e-5 {
 			return errors.New("dipole magnitude mismatch")
 		}
-		meta, e := obj(p["meta"])
-		if e != nil {
-			return e
+		if p.Meta == nil {
+			return errors.New("object required")
 		}
-		if meta["method"] != r.Params["method"] || meta["molecularCharge"] != r.Params["charge"] || meta["multiplicity"] != r.Params["multiplicity"] {
+		if !matchStr(p.Meta.Method, r.Params["method"]) ||
+			!matchFloat(p.Meta.MolecularCharge, r.Params["charge"]) ||
+			!matchFloat(p.Meta.Multiplicity, r.Params["multiplicity"]) {
 			return errors.New("electrostatics metadata mismatch")
 		}
 	case "conformer":
-		sdf, ok := p["sdf3d"].(string)
-		if !ok {
+		var p conformerPayload
+		if err := json.Unmarshal(data, &p); err != nil {
+			return err
+		}
+		if p.SDF3D == nil {
 			return errors.New("conformer SDF missing")
 		}
-		if e := contract.ValidateSDF(sdf); e != nil {
-			return e
+		if err := contract.ValidateSDF(*p.SDF3D); err != nil {
+			return err
 		}
-		meta, e := obj(p["meta"])
-		if e != nil {
-			return e
+		if p.Meta == nil {
+			return errors.New("object required")
 		}
-		if meta["geomVersion"] != r.Params["geomVersion"] || meta["method"] != r.Params["method"] {
+		if !matchStr(p.Meta.GeomVersion, r.Params["geomVersion"]) || !matchStr(p.Meta.Method, r.Params["method"]) {
 			return errors.New("conformer metadata mismatch")
 		}
-		if _, e = obj(p["timingMs"]); e != nil {
-			return e
+		if p.TimingMs == nil {
+			return errors.New("object required")
 		}
 	case "nomenclature":
-		name, ok := p["displayName"].(string)
-		if !ok || name == "" || p["source"] != "openclatura" {
+		var p nomenclaturePayload
+		if err := json.Unmarshal(data, &p); err != nil {
+			return err
+		}
+		if p.DisplayName == nil || *p.DisplayName == "" || !matchStr(p.Source, "openclatura") {
 			return errors.New("invalid naming result")
 		}
-		if _, ok = p["verified"].(bool); !ok {
+		if p.Verified == nil {
 			return errors.New("missing naming verification")
 		}
-		if _, ok = p["trace"].([]any); !ok {
+		if p.Trace == nil {
 			return errors.New("missing naming trace")
 		}
 	default:

@@ -8,7 +8,7 @@ COPY docker/apt-engine.lock /tmp/apt-engine.lock
 RUN apt-get update && xargs apt-get install -y --no-install-recommends < /tmp/apt-engine.lock && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY docker/requirements-engine.lock /app/requirements-engine.lock
-RUN /opt/conda/bin/python -m pip install --require-hashes -r requirements-engine.lock
+RUN /opt/conda/bin/python -m pip install --no-cache-dir --require-hashes -r requirements-engine.lock
 COPY scripts/install_xtb.py /tmp/install_xtb.py
 RUN /opt/conda/bin/python /tmp/install_xtb.py
 COPY src /app/src

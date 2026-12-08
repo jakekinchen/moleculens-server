@@ -44,6 +44,8 @@ def _build_etkdg_params(all_chem: Any, method: str, max_attempts: int) -> tuple[
     else:
         params = all_chem.ETKDG()
         method_norm = "etkdg"
+    if hasattr(params, "timeout"):
+        params.timeout = 10
     return params, method_norm
 
 
@@ -156,7 +158,10 @@ def run_conformer_computation(
 
     t0 = time.time()
     embed_result = 1
+    embed_budget_seconds = 25.0
     for attempt in range(max_attempts):
+        if attempt > 0 and (time.time() - t0) >= embed_budget_seconds:
+            break
         if attempt > 0:
             params.useRandomCoords = True
             mol.RemoveAllConformers()

@@ -1,0 +1,7 @@
+[Unit]
+Description=Check Moleculens host readiness, disk reserve, and container health
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/moleculens/check-host-health.sh

@@ -1,5 +1,6 @@
 """Tests for the guarded Openclatura nomenclature adapter."""
 
+import sys
 from pathlib import Path
 
 import pytest
@@ -9,6 +10,8 @@ from moleculens.api.nomenclature_routes import explain
 from moleculens.api.schemas import NomenclatureRequest
 from moleculens.compute.nomenclature import (
     UnsupportedNomenclatureError,
+    _persistent_py2opsin,
+    _PersistentOpsin,
     _safe_py2opsin,
     explain_nomenclature,
 )
@@ -126,3 +129,41 @@ def test_route_serializes_camel_case_contract() -> None:
     assert payload["opsinStatus"] == "not_requested"
     assert payload["engineVersion"] == "0.1.2"
     assert payload["trace"][0]["engineAtoms"]
+
+
+def test_persistent_opsin_reuses_process_recovers_and_falls_back() -> None:
+    echo_script = (
+        "import os, sys\n"
+        "for line in sys.stdin:\n"
+        "    name = line.strip()\n"
+        "    if name == 'crash':\n"
+        "        sys.exit(1)\n"
+        "    print(f'{os.getpid()}:{name}', flush=True)\n"
+    )
+    client = _PersistentOpsin(command=[sys.executable, "-c", echo_script])
+    fallback_calls: list[tuple] = []
+
+    def delegate(*args, **kwargs):
+        fallback_calls.append((args, kwargs))
+        return "fallback"
+
+    wrapped = _persistent_py2opsin(delegate, client=client)
+    try:
+        r1 = wrapped(["ethanol"])
+        r2 = wrapped(["propan-1-ol"])
+        assert len(r1) == 1 and len(r2) == 1
+        pid1, name1 = r1[0].split(":")
+        pid2, name2 = r2[0].split(":")
+        assert pid1 == pid2 and name1 == "ethanol" and name2 == "propan-1-ol"
+
+        # Non-default flag bypasses persistent client and calls delegate directly.
+        assert wrapped("ethanol", output_format="InChI") == "fallback"
+        assert len(fallback_calls) == 1
+
+        # Simulated process crash triggers clean respawn on next call.
+        assert wrapped(["crash"]) == "fallback"
+        r3 = wrapped(["caffeine"])
+        pid3, name3 = r3[0].split(":")
+        assert pid3 != pid1 and name3 == "caffeine"
+    finally:
+        client.close()

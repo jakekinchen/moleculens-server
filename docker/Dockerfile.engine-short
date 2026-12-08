@@ -1,0 +1,13 @@
+# Slim short-worker chemistry image for conformer + nomenclature only (RDKit, Openclatura, OPSIN/Java 21).
+# Omits Psi4, xTB, scikit-image, scipy, and web/DB dependencies.
+FROM python:3.12-slim-trixie@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+USER root
+COPY docker/apt-engine.lock /tmp/apt-engine.lock
+RUN apt-get update && xargs apt-get install -y --no-install-recommends < /tmp/apt-engine.lock && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY docker/requirements-engine-short.lock /app/requirements-engine-short.lock
+RUN /usr/local/bin/python -m pip install --no-cache-dir --require-hashes -r requirements-engine-short.lock
+COPY src /app/src
+ENV PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ENV PYTHONPATH=/app/src ENGINE_BUILD=short-rdkit-openclatura-linux-amd64
+ENTRYPOINT ["python", "-m", "moleculens.adapter"]

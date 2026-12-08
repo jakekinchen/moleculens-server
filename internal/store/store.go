@@ -320,12 +320,40 @@ func (s *Store) IsAttemptHeld(ctx context.Context, key, token string) (bool, err
 	err := s.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM moleculens_v2.jobs WHERE cache_key=$1 AND token=$2 AND state IN ('pending','running','done'))`, key, token).Scan(&exists)
 	return exists, err
 }
+func (s *Store) ActiveWorkers(ctx context.Context) (int, error) {
+	var n int
+	err := s.Pool.QueryRow(ctx, `SELECT count(*) FROM moleculens_v2.workers WHERE heartbeat > now() - interval '30 seconds'`).Scan(&n)
+	return n, err
+}
+func (s *Store) TouchAccess(ctx context.Context, id string) error {
+	_, err := s.Pool.Exec(ctx, `UPDATE moleculens_v2.jobs SET last_accessed_at=now() WHERE id=$1 AND state='done' AND (last_accessed_at IS NULL OR last_accessed_at < now() - interval '1 hour')`, id)
+	return err
+}
+func (s *Store) ColdAvailableJobs(ctx context.Context, minAge time.Duration, limit int) ([]*Job, error) {
+	rows, err := s.Pool.Query(ctx, `SELECT `+columns+` FROM moleculens_v2.jobs WHERE state='done' AND available AND token IS NOT NULL AND COALESCE(last_accessed_at, completed_at) < now() - $1 * interval '1 second' ORDER BY COALESCE(last_accessed_at, completed_at) ASC LIMIT $2`, minAge.Seconds(), limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var jobs []*Job
+	for rows.Next() {
+		j, err := scan(rows)
+		if err != nil {
+			return nil, err
+		}
+		jobs = append(jobs, j)
+	}
+	return jobs, rows.Err()
+}
 func (s *Store) Ready(ctx context.Context, versions string) error {
 	var n int
 	err := s.Pool.QueryRow(ctx, `SELECT count(*) FROM jsonb_each_text($1::jsonb) expected WHERE NOT EXISTS (
  SELECT 1 FROM moleculens_v2.workers w WHERE heartbeat>now()-interval '30 seconds'
- AND capabilities->>'psi4' NOT IN ('','unavailable')
  AND (capabilities->>'compatibility')::jsonb->>expected.key=expected.value
+ AND (expected.key <> 'orbital' OR (COALESCE(capabilities->>'psi4','') NOT IN ('','unavailable') AND COALESCE(capabilities->>'rdkit','') NOT IN ('','unavailable')))
+ AND (expected.key <> 'electrostatics' OR (COALESCE(capabilities->>'rdkit','') NOT IN ('','unavailable') AND COALESCE(capabilities->>'xtb','') NOT IN ('','unavailable')))
+ AND (expected.key <> 'conformer' OR COALESCE(capabilities->>'rdkit','') NOT IN ('','unavailable'))
+ AND (expected.key <> 'nomenclature' OR (COALESCE(capabilities->>'rdkit','') NOT IN ('','unavailable') AND COALESCE(capabilities->>'openclatura','') NOT IN ('','unavailable') AND COALESCE(capabilities->>'java','') NOT IN ('','unavailable')))
 )`, versions).Scan(&n)
 	if err != nil {
 		return err

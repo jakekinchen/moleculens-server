@@ -111,3 +111,22 @@ def test_adapter_serve_stdio_handles_nomenclature_and_rejects_orbital(tmp_path: 
     assert lines[1]["ok"] is False
     assert "not permitted in warm mode" in lines[1]["error"]
     assert (out1 / "manifest.json").exists()
+
+
+def test_short_worker_imports_stay_isolated_from_web_db_and_skimage() -> None:
+    code = """
+import sys
+from moleculens.api.schemas import ComputeResult, ConformerMeta, ElectrostaticsResult
+from moleculens.compute.conformers import run_conformer_computation
+from moleculens.compute.nomenclature import explain_nomenclature
+forbidden = {"fastapi", "uvicorn", "sqlalchemy", "alembic", "skimage", "scipy", "psi4"}
+leaked = sorted(mod for mod in forbidden if mod in sys.modules)
+assert not leaked, f"unexpectedly imported modules: {leaked}"
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr + proc.stdout

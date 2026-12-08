@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -37,11 +38,23 @@ type fakeStore struct {
 	legacyNames        []string
 	legacyMeta         map[string]any
 	legacyArtifactsErr error
-	unavailableCalls   int
+	activeWorkers      int
+	activeWorkersErr   error
+	panicOnReady       bool
+	unavailableCalls   atomic.Int64
+	touchCalls         atomic.Int64
 }
 
-func (f *fakeStore) Ready(context.Context, string) error             { return f.readyErr }
+func (f *fakeStore) Ready(context.Context, string) error {
+	if f.panicOnReady {
+		panic("boom")
+	}
+	return f.readyErr
+}
 func (f *fakeStore) Counts(context.Context) (store.JobCounts, error) { return f.counts, f.countsErr }
+func (f *fakeStore) ActiveWorkers(context.Context) (int, error) {
+	return f.activeWorkers, f.activeWorkersErr
+}
 func (f *fakeStore) Admit(context.Context, string, string, []byte, int) (*store.Job, bool, error) {
 	return f.admitJob, f.admitCached, f.admitErr
 }
@@ -52,7 +65,11 @@ func (f *fakeStore) Cached(context.Context, string, string) (*store.Job, error) 
 	return f.cachedJob, f.cachedErr
 }
 func (f *fakeStore) Unavailable(context.Context, *store.Job) error {
-	f.unavailableCalls++
+	f.unavailableCalls.Add(1)
+	return nil
+}
+func (f *fakeStore) TouchAccess(context.Context, string) error {
+	f.touchCalls.Add(1)
 	return nil
 }
 func (f *fakeStore) Legacy(context.Context, string, string) (*store.LegacyJob, error) {
@@ -251,5 +268,166 @@ func TestLegacyArtifactsDBErrorReturns503(t *testing.T) {
 	code, resp := httpCall(t, a.Handler(), "GET", "/v1/orbitals/artifacts/legacykey/Dt.cube", nil)
 	if code != 503 || resp["detail"].(map[string]any)["code"] != "database_unavailable" {
 		t.Fatalf("legacy DB error returned %d %v, want 503 database_unavailable", code, resp)
+	}
+}
+
+func TestRateLimitingAndSpoofedXFFProtection(t *testing.T) {
+	a := &API{
+		Store:            &fakeStore{getErr: pgx.ErrNoRows},
+		Root:             t.TempDir(),
+		LegacyRoot:       t.TempDir(),
+		Capacity:         10,
+		SubmitRatePerMin: 6,
+		SubmitBurst:      2,
+	}
+	h := a.Handler()
+	post := func(xff string) int {
+		req := httptest.NewRequest("POST", "/v1/nomenclature/explain", bytes.NewReader([]byte(`{}`)))
+		req.RemoteAddr = "127.0.0.1:43210"
+		req.Header.Set("X-Forwarded-For", xff)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	// First two requests consume burst; third request with spoofed prefix must still be blocked
+	// because clientIP selects the right-most non-private IP (203.0.113.5).
+	if code := post("198.51.100.1, 203.0.113.5"); code == 429 {
+		t.Fatalf("burst request 1 unexpectedly rate limited")
+	}
+	if code := post("198.51.100.2, 203.0.113.5"); code == 429 {
+		t.Fatalf("burst request 2 unexpectedly rate limited")
+	}
+	if code := post("198.51.100.3, 203.0.113.5"); code != 429 {
+		t.Fatalf("expected 429 on 3rd request from same real IP despite spoofed XFF prefix, got %d", code)
+	}
+	// Probes must stay unaffected by rate limiting.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/live", nil))
+	if rec.Code != 200 {
+		t.Fatalf("/live blocked by rate limiter: %d", rec.Code)
+	}
+}
+
+func TestAdmissionTokenProtectsPostRoutes(t *testing.T) {
+	a := &API{
+		Store:          &fakeStore{getErr: pgx.ErrNoRows},
+		Root:           t.TempDir(),
+		LegacyRoot:     t.TempDir(),
+		Capacity:       10,
+		AdmissionToken: "super-secret-token",
+	}
+	h := a.Handler()
+	req := httptest.NewRequest("POST", "/v1/nomenclature/explain", bytes.NewReader([]byte(`{}`)))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != 401 {
+		t.Fatalf("missing bearer token returned %d, want 401", rec.Code)
+	}
+
+	req = httptest.NewRequest("POST", "/v1/nomenclature/explain", bytes.NewReader([]byte(`{}`)))
+	req.Header.Set("Authorization", "Bearer wrong")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != 401 {
+		t.Fatalf("wrong bearer token returned %d, want 401", rec.Code)
+	}
+
+	req = httptest.NewRequest("POST", "/v1/nomenclature/explain", bytes.NewReader([]byte(`{}`)))
+	req.Header.Set("Authorization", "Bearer super-secret-token")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != 422 {
+		t.Fatalf("valid bearer token should reach validation (422), got %d", rec.Code)
+	}
+
+	// GET endpoints remain public even when admission token is configured.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/v1/orbitals/jobs/g_missing", nil))
+	if rec.Code != 404 {
+		t.Fatalf("GET job returned %d, want 404", rec.Code)
+	}
+}
+
+func TestPrometheusMetricsRequestIDAndPanicRecovery(t *testing.T) {
+	fs := &fakeStore{
+		counts:        store.JobCounts{Pending: 1, Running: 2, Done: 10, Error: 3},
+		activeWorkers: 2,
+	}
+	a := &API{Store: fs, Root: t.TempDir(), LegacyRoot: t.TempDir(), Capacity: 10}
+	h := a.Handler()
+
+	req := httptest.NewRequest("GET", "/metrics", nil)
+	req.Header.Set("X-Request-Id", "req-check-123")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != 200 || rec.Header().Get("X-Request-Id") != "req-check-123" {
+		t.Fatalf("metrics/request-id mismatch: %d headers=%v", rec.Code, rec.Header())
+	}
+	body := rec.Body.String()
+	for _, want := range []string{
+		`moleculens_jobs{state="done"} 10`,
+		`moleculens_workers_active 2`,
+		`moleculens_storage_free_bytes`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("prometheus metrics missing %q:\n%s", want, body)
+		}
+	}
+
+	fs.panicOnReady = true
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/ready", nil))
+	if rec.Code != 500 || !strings.Contains(rec.Body.String(), "internal_error") || rec.Header().Get("X-Request-Id") == "" {
+		t.Fatalf("panic recovery failed: %d headers=%v body=%s", rec.Code, rec.Header(), rec.Body.String())
+	}
+}
+
+func TestArtifactETag304AndJobPollSkipsCubeHashing(t *testing.T) {
+	root := t.TempDir()
+	key := strings.Repeat("e", 64)
+	token := strings.Repeat("f", 32)
+	dir := filepath.Join(root, key, token)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	respPayload := []byte(`{"orbitals":{},"meta":{}}`)
+	respSum := sha256.Sum256(respPayload)
+	if err := os.WriteFile(filepath.Join(dir, "response.json"), respPayload, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cube := []byte("cube-bytes")
+	cubeSum := sha256.Sum256(cube)
+	cubeHex := hex.EncodeToString(cubeSum[:])
+	// Omit Dt.cube initially to verify GET /jobs/{id} uses LoadPayload (only checks response.json).
+	m := engine.Manifest{
+		Protocol:  1,
+		Kind:      "orbital",
+		Key:       key,
+		Token:     token,
+		Payload:   "response.json",
+		ElapsedMS: 12.5,
+		Files: []engine.File{
+			{Name: "response.json", Size: int64(len(respPayload)), SHA256: hex.EncodeToString(respSum[:])},
+			{Name: "Dt.cube", Size: int64(len(cube)), SHA256: cubeHex},
+		},
+	}
+	mb, _ := json.Marshal(m)
+	job := &store.Job{ID: "g_orb1", Kind: "orbital", Key: key, State: "done", Token: &token, Manifest: mb, Created: time.Now()}
+	fs := &fakeStore{getJob: job, cachedJob: job}
+	a := &API{Store: fs, Root: root, LegacyRoot: t.TempDir(), Capacity: 10}
+	h := a.Handler()
+
+	code, body := httpCall(t, h, "GET", "/v1/orbitals/jobs/g_orb1", nil)
+	if code != 200 || body["status"] != "done" {
+		t.Fatalf("GET job poll should skip auxiliary .cube hashing: %d %v", code, body)
+	}
+
+	// Now test 304 Not Modified on matching ETag without even reading disk!
+	req := httptest.NewRequest("GET", "/v1/orbitals/artifacts/"+key+"/Dt.cube", nil)
+	req.Header.Set("If-None-Match", `"`+cubeHex+`"`)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != 304 || rec.Header().Get("ETag") != `"`+cubeHex+`"` {
+		t.Fatalf("expected 304 Not Modified on ETag match, got %d headers=%v", rec.Code, rec.Header())
 	}
 }
