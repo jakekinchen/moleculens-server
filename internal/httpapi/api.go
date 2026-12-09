@@ -60,14 +60,18 @@ type API struct {
 	SubmitBurst           int
 	ReadRatePerMin        float64
 	ReadBurst             int
+	AnnotationClient      *http.Client
+	ProteinWaitTimeout    time.Duration
 
-	initOnce      sync.Once
-	reqSlots      chan struct{}
-	readSlots     chan struct{}
-	touchSlots    chan struct{}
-	submitLimiter *ipRateLimiter
-	readLimiter   *ipRateLimiter
-	metrics       *metricsRegistry
+	initOnce         sync.Once
+	reqSlots         chan struct{}
+	readSlots        chan struct{}
+	touchSlots       chan struct{}
+	submitLimiter    *ipRateLimiter
+	readLimiter      *ipRateLimiter
+	metrics          *metricsRegistry
+	annCache         *annotationCache
+	defaultAnnClient *http.Client
 }
 
 type errorDetail struct {
@@ -125,6 +129,8 @@ func (a *API) init() {
 		a.submitLimiter = newIPRateLimiter(a.SubmitRatePerMin, a.SubmitBurst)
 		a.readLimiter = newIPRateLimiter(a.ReadRatePerMin, a.ReadBurst)
 		a.metrics = newMetricsRegistry()
+		a.annCache = newAnnotationCache()
+		a.defaultAnnClient = defaultAnnotationClient()
 	})
 }
 
@@ -284,6 +290,7 @@ func (a *API) Handler() http.Handler {
 		apiMux.HandleFunc("GET /v1/"+path+"/artifacts/{key}/{file}", func(w http.ResponseWriter, r *http.Request) { a.artifact(w, r, kind) })
 	}
 	apiMux.HandleFunc("POST /v1/nomenclature/explain", func(w http.ResponseWriter, r *http.Request) { a.submit(w, r, "nomenclature") })
+	a.registerProteinRoutes(apiMux)
 	// This metric describes durable current jobs; it does not fabricate legacy
 	// in-process cache-hit counters across service restarts.
 	apiMux.HandleFunc("GET /metrics/cache", func(w http.ResponseWriter, r *http.Request) {
@@ -409,7 +416,7 @@ func (a *API) submit(w http.ResponseWriter, r *http.Request, kind string) {
 		failure(w, 503, "storage_unavailable", "Artifact storage unavailable")
 		return
 	}
-	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 4_000_000))
+	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodyBytesForKind(kind)))
 	if err != nil {
 		if r.Context().Err() != nil {
 			return
@@ -436,93 +443,26 @@ func (a *API) submit(w http.ResponseWriter, r *http.Request, kind string) {
 		failure(w, 500, "encoding_error", "Could not encode request")
 		return
 	}
-	var j *store.Job
-	var cached bool
-	var cachedPayload []byte
-	var cachedManifest *engine.Manifest
-	// A corrupt cache pointer is invalidated independently, then one bounded
-	// admission retry creates/reuses a fresh job. Historical done is unchanged.
-	for attempt := 0; attempt < 2; attempt++ {
-		j, cached, err = a.Store.Admit(r.Context(), kind, req.Key, body, a.Capacity)
-		if err != nil {
-			if errors.Is(err, store.ErrFull) {
-				w.Header().Set("Retry-After", "2")
-				failure(w, 429, "queue_full", err.Error())
-			} else {
-				slog.Error("job admission failed", "kind", kind, "key", req.Key, "error", err)
-				failure(w, 503, "database_unavailable", "Admission unavailable")
-			}
-			return
+	j, cached, cachedPayload, cachedManifest, admitStatus, admitCode, admitMsg := a.admitWithCacheCheck(r.Context(), kind, req, body)
+	if admitStatus != 0 {
+		if admitStatus == http.StatusTooManyRequests {
+			w.Header().Set("Retry-After", "2")
+		} else if admitCode == "busy" {
+			w.Header().Set("Retry-After", "1")
 		}
-		if cached {
-			p, m, pErr := a.payload(j)
-			if pErr != nil {
-				if errors.Is(pErr, errReadCapacity) {
-					resultFailure(w, pErr, "Result unavailable")
-					return
-				}
-				slog.Warn("cached artifact failed integrity check; invalidating", "job", j.ID, "key", j.Key, "error", pErr)
-				if e := a.Store.Unavailable(r.Context(), j); e != nil {
-					slog.Error("failed marking job unavailable", "job", j.ID, "error", e)
-					failure(w, 503, "result_unavailable", "Result unavailable")
-					return
-				}
-				continue
-			}
-			cachedPayload, cachedManifest = p, m
-			a.touchAccessAsync(j.ID)
-		}
-		break
+		failure(w, admitStatus, admitCode, admitMsg)
+		return
 	}
-	a.metrics.recordCache(kind, cached)
 
-	wait := time.Duration(req.WaitMS) * time.Millisecond
-	if kind == "nomenclature" {
-		wait = 9 * time.Second
-	}
-	if wait > 0 && j.State != "done" && j.State != "error" {
-		wakeCh, unsub := a.Notifier.Subscribe(j.ID)
-		defer unsub()
-		// Re-check once after subscribing so completions racing with Subscribe are never missed.
-		j, err = a.Store.Get(r.Context(), j.ID, kind)
-		if err != nil {
-			slog.Error("job poll failed", "job", j.ID, "kind", kind, "error", err)
-			failure(w, 503, "database_unavailable", "Polling unavailable")
+	wait := a.syncWaitDuration(kind, req.WaitMS)
+	j, err = a.waitForTerminalJob(r.Context(), j, kind, wait)
+	if err != nil {
+		if r.Context().Err() != nil {
 			return
 		}
-		if j.State != "done" && j.State != "error" {
-			deadline := time.NewTimer(wait)
-			defer deadline.Stop()
-			pollInterval := 50 * time.Millisecond
-			if a.Notifier != nil {
-				pollInterval = time.Second
-			}
-			ticker := time.NewTicker(pollInterval)
-			defer ticker.Stop()
-		waitLoop:
-			for j.State != "done" && j.State != "error" {
-				select {
-				case <-r.Context().Done():
-					return
-				case <-deadline.C:
-					break waitLoop
-				case <-wakeCh:
-					j, err = a.Store.Get(r.Context(), j.ID, kind)
-					if err != nil {
-						slog.Error("job poll failed after notification", "job", j.ID, "kind", kind, "error", err)
-						failure(w, 503, "database_unavailable", "Polling unavailable")
-						return
-					}
-				case <-ticker.C:
-					j, err = a.Store.Get(r.Context(), j.ID, kind)
-					if err != nil {
-						slog.Error("job poll failed", "job", j.ID, "kind", kind, "error", err)
-						failure(w, 503, "database_unavailable", "Polling unavailable")
-						return
-					}
-				}
-			}
-		}
+		slog.Error("job poll failed", "job", j.ID, "kind", kind, "error", err)
+		failure(w, 503, "database_unavailable", "Polling unavailable")
+		return
 	}
 	if kind == "nomenclature" {
 		if j.State == "done" {
@@ -547,6 +487,32 @@ func (a *API) submit(w http.ResponseWriter, r *http.Request, kind string) {
 			return
 		}
 		failure(w, 503, "naming_busy", "Naming job is still pending; retry the same request")
+		return
+	}
+	if contract.IsProteinKind(kind) {
+		if j.State == "done" {
+			p := cachedPayload
+			if p == nil {
+				var e error
+				p, _, e = a.payload(j)
+				if e != nil {
+					if !errors.Is(e, errReadCapacity) {
+						slog.Warn("protein result unavailable", "job", j.ID, "kind", kind, "error", e)
+					}
+					resultFailure(w, e, "Protein result unavailable")
+					return
+				}
+			}
+			write(w, 200, json.RawMessage(p))
+			return
+		}
+		if j.State == "error" {
+			status, code, msg := parseProteinError(j.Error)
+			failure(w, status, code, msg)
+			return
+		}
+		w.Header().Set("Retry-After", "2")
+		failure(w, 503, "protein_busy", "Protein analysis job is still running; retry the same request")
 		return
 	}
 	a.respond(w, r, j, cached, cachedPayload, cachedManifest)

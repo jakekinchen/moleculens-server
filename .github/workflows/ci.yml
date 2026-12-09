@@ -46,8 +46,8 @@ jobs:
           chmod 777 var/ci-artifacts
           qm_image_id=$(docker image inspect moleculens-go-worker:candidate --format '{{.Id}}')
           short_image_id=$(docker image inspect moleculens-go-worker-short:candidate --format '{{.Id}}')
-          docker run -d --name qualified-worker --network host --memory 3g --cpus 2 --pids-limit 128 --init -e DATABASE_URL -e "ENGINE_BUILD=$qm_image_id" -v "$PWD/var/ci-artifacts:/var/go-artifacts" moleculens-go-worker:candidate worker --kinds orbital,electrostatics --artifacts /var/go-artifacts --python /opt/conda/bin/python --python-path /app/src
-          docker run -d --name qualified-short-worker --network host --memory 768m --cpus 1 --pids-limit 128 --init -e DATABASE_URL -e "ENGINE_BUILD=$short_image_id" -v "$PWD/var/ci-artifacts:/var/go-artifacts" moleculens-go-worker-short:candidate worker --kinds conformer,nomenclature --warm --artifacts /var/go-artifacts --python-path /app/src --conformer-timeout 45s --nomenclature-timeout 8s
+          docker run -d --name qualified-worker --network host --memory 3g --cpus 2 --pids-limit 128 --init -e DATABASE_URL -e "ENGINE_BUILD=$qm_image_id" -v "$PWD/var/ci-artifacts:/var/go-artifacts" moleculens-go-worker:candidate worker --kinds orbital,electrostatics,protein_pockets,protein_electrostatics --artifacts /var/go-artifacts --python /opt/conda/bin/python --python-path /app/src
+          docker run -d --name qualified-short-worker --network host --memory 768m --cpus 1 --pids-limit 128 --init -e DATABASE_URL -e "ENGINE_BUILD=$short_image_id" -v "$PWD/var/ci-artifacts:/var/go-artifacts" moleculens-go-worker-short:candidate worker --kinds conformer,nomenclature,protein_analyze,protein_qm_zoom_extract,protein_align,protein_mutate_preview,protein_ribbon,protein_story_resolve --warm --artifacts /var/go-artifacts --python-path /app/src --conformer-timeout 45s --nomenclature-timeout 8s
           docker run -d --name qualified-api --network host --memory 512m -e DATABASE_URL -v "$PWD/var/ci-artifacts:/var/go-artifacts:ro" -v "$PWD/var/ci-legacy:/var/legacy-artifacts:ro" moleculens-go-api:candidate api --artifacts /var/go-artifacts --legacy-artifacts /var/legacy-artifacts --rate-submit-rpm 0 --rate-read-rpm 0
           for attempt in $(seq 1 30); do
             if curl -fsS http://127.0.0.1:8000/ready; then exit 0; fi
@@ -58,6 +58,24 @@ jobs:
         run: |
           uv run pytest tests/integration/test_legacy_postgres.py -q
           python3 scripts/qualify_go_service.py --url http://127.0.0.1:8000 --output build/native-http.json
+          uv run python - <<'PYTEST'
+          import json
+          import runpy
+          from urllib.request import Request, urlopen
+
+          fixture = runpy.run_path("tests/unit/test_protein_backend.py")["_build_helix_with_ligand_pdb"]()
+          base = "http://127.0.0.1:8000/v1/proteins"
+          request = Request(
+              f"{base}/analyze",
+              data=json.dumps({"structureContent": fixture, "formatHint": "pdb"}).encode(),
+              headers={"Content-Type": "application/json"},
+          )
+          with urlopen(request, timeout=25) as response:
+              result = json.load(response)
+          assert result["residues"], "No residues returned by the short worker"
+          with urlopen(f"{base}/stories", timeout=10) as response:
+              assert json.load(response), "Story catalog is empty"
+          PYTEST
           curl -fsS http://127.0.0.1:8000/metrics | grep -q "moleculens_http_requests_total"
           docker run --rm --memory 3g --cpus 2 -v "$PWD/scripts:/scripts:ro" --entrypoint /opt/conda/bin/python moleculens-engine:qualified /scripts/qualify_native_xtb.py > build/xtb-translation.json
           uv run python scripts/qualify_crash_recovery.py --url http://127.0.0.1:8000 --docker-context default --worker qualified-worker --output build/crash-recovery.json

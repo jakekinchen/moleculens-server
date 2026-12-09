@@ -19,7 +19,20 @@ import (
 const MaxInput = 2_000_000
 const Protocol = 1
 
-var Versions = map[string]string{"orbital": "psi4-2", "electrostatics": "esp-2", "conformer": "rdkit-conformer-2", "nomenclature": "openclatura-1"}
+var Versions = map[string]string{
+	"orbital":                 "psi4-2",
+	"electrostatics":          "esp-2",
+	"conformer":               "rdkit-conformer-2",
+	"nomenclature":            "openclatura-1",
+	"protein_analyze":         "protein-1",
+	"protein_qm_zoom_extract": "protein-1",
+	"protein_pockets":         "protein-1",
+	"protein_electrostatics":  "protein-1",
+	"protein_align":           "protein-1",
+	"protein_mutate_preview":  "protein-1",
+	"protein_ribbon":          "protein-1",
+	"protein_story_resolve":   "protein-1",
+}
 
 type Request struct {
 	Protocol      int            `json:"protocol"`
@@ -427,7 +440,13 @@ func Normalize(kind string, data []byte) (*Request, error) {
 		}
 		p["verifyOpsin"] = b
 	default:
-		return nil, errors.New("unsupported operation")
+		if IsProteinKind(kind) {
+			if err = normalizeProtein(kind, m, r); err != nil {
+				return nil, err
+			}
+		} else {
+			return nil, errors.New("unsupported operation")
+		}
 	}
 	if err != nil {
 		return nil, err

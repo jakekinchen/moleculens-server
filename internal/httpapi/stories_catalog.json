@@ -1,0 +1,755 @@
+{
+  "stories": [
+    {
+      "id": "chymotrypsin-catalytic-triad",
+      "title": "Chymotrypsin: The Serine Protease Catalytic Triad",
+      "subtitle": "How an acid-base relay turns an ordinary alcohol into a potent nucleophile",
+      "pdbId": "4CHA",
+      "uniprotAccession": "P00766",
+      "difficulty": "biochem",
+      "audienceTags": [
+        "ochem",
+        "biochem",
+        "enzymes",
+        "catalysis"
+      ],
+      "learningObjectives": [
+        "Connect sidechain pKa and H-bond networks to nucleophilic activation of Ser195.",
+        "Locate the oxyanion hole and explain tetrahedral intermediate stabilization.",
+        "Relate the hydrophobic S1 pocket to aromatic substrate specificity."
+      ],
+      "estimatedMinutes": 8,
+      "recommendedPh": 7.4,
+      "steps": [
+        {
+          "stepIndex": 0,
+          "title": "Two Beta-Barrel Domains Form the Active-Site Cleft",
+          "narration": "Chymotrypsin folds into two six-stranded beta-barrels. The catalytic residues are far apart in primary sequence (His57, Asp102, Ser195), yet folding brings them together right in the crevice between the two barrels.",
+          "ochemTakeaway": "3D folding creates a pre-organized microenvironment that lowers activation entropy.",
+          "structuralNote": "Antiparallel beta-barrels provide a rigid scaffold while surface loops tune substrate specificity.",
+          "mode": "learn",
+          "colorLens": "secondary_structure",
+          "ph": 7.4,
+          "focusSelectors": [],
+          "pocketRadiusAngstrom": null,
+          "visibleContactKinds": [
+            "disulfide"
+          ],
+          "showBackboneHbonds": false,
+          "slabHalfWidthAngstrom": null,
+          "qmZoomPreset": null,
+          "quiz": null
+        },
+        {
+          "stepIndex": 1,
+          "title": "The Asp102-His57-Ser195 Charge-Relay Triad",
+          "narration": "Normally a serine alcohol (-CH2OH, pKa ~ 16) is a weak nucleophile. Here, His57 acts as a general base to deprotonate Ser195, while buried Asp102 electrostatically stabilizes the resulting positively charged imidazolium ring.",
+          "ochemTakeaway": "General base catalysis + electrostatic stabilization of a conjugate acid boosts nucleophilicity.",
+          "structuralNote": "Asp102 sits in a low-dielectric, solvent-shielded pocket that strengthens its H-bond to His57.",
+          "mode": "learn",
+          "colorLens": "sidechain_chemistry",
+          "ph": 7.4,
+          "focusSelectors": [
+            {
+              "role": "catalytic",
+              "label": "Asp102",
+              "chainId": null,
+              "resSeqStart": 102,
+              "resSeqEnd": 102,
+              "resName": "ASP"
+            },
+            {
+              "role": "catalytic",
+              "label": "His57",
+              "chainId": null,
+              "resSeqStart": 57,
+              "resSeqEnd": 57,
+              "resName": "HIS"
+            },
+            {
+              "role": "catalytic",
+              "label": "Ser195",
+              "chainId": null,
+              "resSeqStart": 195,
+              "resSeqEnd": 195,
+              "resName": "SER"
+            }
+          ],
+          "pocketRadiusAngstrom": 5.0,
+          "visibleContactKinds": [
+            "hydrogen_bond",
+            "salt_bridge"
+          ],
+          "showBackboneHbonds": false,
+          "slabHalfWidthAngstrom": null,
+          "qmZoomPreset": {
+            "targetKind": "electrostatics",
+            "residueScope": "sidechain_cap",
+            "selectors": [
+              {
+                "role": "catalytic",
+                "label": "Asp102",
+                "chainId": null,
+                "resSeqStart": 102,
+                "resSeqEnd": 102,
+                "resName": "ASP"
+              },
+              {
+                "role": "catalytic",
+                "label": "His57",
+                "chainId": null,
+                "resSeqStart": 57,
+                "resSeqEnd": 57,
+                "resName": "HIS"
+              },
+              {
+                "role": "catalytic",
+                "label": "Ser195",
+                "chainId": null,
+                "resSeqStart": 195,
+                "resSeqEnd": 195,
+                "resName": "SER"
+              }
+            ],
+            "caption": "Inspect xTB electrostatic complementarity across the Asp102-His57-Ser195 triad."
+          },
+          "quiz": {
+            "prompt": "Why is Histidine (pKa ~ 6.0) uniquely suited for the middle role in the catalytic triad at pH 7.4?",
+            "choices": [
+              "Its imidazole ring can readily act as both a proton acceptor (base) and proton donor (acid) near physiological pH.",
+              "It forms a permanent covalent amide bond with the peptide substrate.",
+              "It has the highest Kyte-Doolittle hydropathy of all amino acids."
+            ],
+            "correctIndex": 0,
+            "explanation": "Because His has a sidechain pKa close to physiological pH, it easily toggles between neutral base and protonated imidazolium acid during catalysis."
+          }
+        },
+        {
+          "stepIndex": 2,
+          "title": "The Oxyanion Hole Stabilizes the Tetrahedral Intermediate",
+          "narration": "When Ser195 attacks the planar substrate amide carbonyl, the carbonyl oxygen develops a full negative charge (oxyanion). Two backbone amide N-H donors from Gly193 and Ser195 point directly into this cavity to H-bond the oxyanion.",
+          "ochemTakeaway": "Transition-state stabilization lowers \u0394G\u2021 preferentially over the ground-state planar amide.",
+          "structuralNote": "The oxyanion hole uses main-chain amide dipoles rather than sidechains, keeping geometry tightly conserved.",
+          "mode": "learn",
+          "colorLens": "charge_at_ph",
+          "ph": 7.4,
+          "focusSelectors": [
+            {
+              "role": "backbone",
+              "label": "Gly193",
+              "chainId": null,
+              "resSeqStart": 193,
+              "resSeqEnd": 193,
+              "resName": "GLY"
+            },
+            {
+              "role": "catalytic",
+              "label": "Ser195",
+              "chainId": null,
+              "resSeqStart": 195,
+              "resSeqEnd": 195,
+              "resName": "SER"
+            }
+          ],
+          "pocketRadiusAngstrom": 4.5,
+          "visibleContactKinds": [
+            "hydrogen_bond"
+          ],
+          "showBackboneHbonds": true,
+          "slabHalfWidthAngstrom": null,
+          "qmZoomPreset": null,
+          "quiz": null
+        },
+        {
+          "stepIndex": 3,
+          "title": "The S1 Hydrophobic Specificity Pocket",
+          "narration": "Chymotrypsin selectively cleaves after bulky aromatic residues (Phe, Tyr, Trp). Its deep, nonpolar S1 pocket lined by Gly216 and Gly226 accommodates flat aromatic rings, whereas trypsin swaps Ser189 for negatively charged Asp189 to bind Lys/Arg.",
+          "ochemTakeaway": "Noncovalent hydrophobic and van der Waals complementarity governs substrate selectivity.",
+          "structuralNote": "Compare Ser189 with a virtual Ser189->Asp mutation preview to see trypsin's selectivity switch.",
+          "mode": "inspect",
+          "colorLens": "hydrophobicity",
+          "ph": 7.4,
+          "focusSelectors": [
+            {
+              "role": "pocket",
+              "label": "Ser189",
+              "chainId": null,
+              "resSeqStart": 189,
+              "resSeqEnd": 189,
+              "resName": "SER"
+            },
+            {
+              "role": "pocket",
+              "label": "Gly216",
+              "chainId": null,
+              "resSeqStart": 216,
+              "resSeqEnd": 216,
+              "resName": "GLY"
+            },
+            {
+              "role": "pocket",
+              "label": "Gly226",
+              "chainId": null,
+              "resSeqStart": 226,
+              "resSeqEnd": 226,
+              "resName": "GLY"
+            }
+          ],
+          "pocketRadiusAngstrom": 5.5,
+          "visibleContactKinds": [
+            "hydrophobic",
+            "pi_stacking"
+          ],
+          "showBackboneHbonds": false,
+          "slabHalfWidthAngstrom": 7.0,
+          "qmZoomPreset": null,
+          "quiz": null
+        }
+      ]
+    },
+    {
+      "id": "carbonic-anhydrase-zinc",
+      "title": "Carbonic Anhydrase II: Metalloenzyme Lewis Acid Catalysis",
+      "subtitle": "How a coordinated Zn2+ ion turns water into hydroxide at neutral pH",
+      "pdbId": "1CA2",
+      "uniprotAccession": "P00918",
+      "difficulty": "biochem",
+      "audienceTags": [
+        "ochem",
+        "biochem",
+        "metalloenzymes",
+        "acid_base"
+      ],
+      "learningObjectives": [
+        "Inspect tetrahedral Zn2+ coordination by three conserved histidines.",
+        "Explain how metal Lewis acidity depresses the pKa of bound water from 15.7 to ~7.",
+        "Trace the His64 proton shuttle connecting the active site to bulk solvent."
+      ],
+      "estimatedMinutes": 6,
+      "recommendedPh": 7.4,
+      "steps": [
+        {
+          "stepIndex": 0,
+          "title": "A Deep Conical Active-Site Cavity",
+          "narration": "Carbonic anhydrase II is one of nature's fastest enzymes (~10^6 s^-1). A deep amphiphilic cleft leads straight to a catalytic Zn2+ ion at the bottom of the funnel.",
+          "ochemTakeaway": "One wall of the pocket is hydrophobic to position nonpolar CO2; the opposite wall is polar for proton transfer.",
+          "structuralNote": "A central 10-stranded twisted beta-sheet spans the entire monomer core.",
+          "mode": "learn",
+          "colorLens": "hydrophobicity",
+          "ph": 7.4,
+          "focusSelectors": [
+            {
+              "role": "metal",
+              "label": "Zn2+",
+              "chainId": null,
+              "resSeqStart": null,
+              "resSeqEnd": null,
+              "resName": "ZN"
+            }
+          ],
+          "pocketRadiusAngstrom": 6.5,
+          "visibleContactKinds": [
+            "metal_coordination"
+          ],
+          "showBackboneHbonds": false,
+          "slabHalfWidthAngstrom": 8.0,
+          "qmZoomPreset": null,
+          "quiz": null
+        },
+        {
+          "stepIndex": 1,
+          "title": "Tetrahedral Zn2+ Coordination & Water pKa Depression",
+          "narration": "His94, His96, and His119 coordinate Zn2+ as three vertices of a tetrahedron, leaving the fourth site for water. Electron withdrawal by Zn2+ lowers the bound water's pKa from 15.7 down to ~6.8, generating a potent Zn-OH- nucleophile right at physiological pH.",
+          "ochemTakeaway": "Lewis acid coordination polarizes the O-H bond, stabilizing the conjugate base (hydroxide).",
+          "structuralNote": "Notice His94 and His96 coordinate via NE2 while His119 coordinates via ND1.",
+          "mode": "learn",
+          "colorLens": "sidechain_chemistry",
+          "ph": 7.4,
+          "focusSelectors": [
+            {
+              "role": "metal",
+              "label": "Zn2+",
+              "chainId": null,
+              "resSeqStart": null,
+              "resSeqEnd": null,
+              "resName": "ZN"
+            },
+            {
+              "role": "catalytic",
+              "label": "His94",
+              "chainId": null,
+              "resSeqStart": 94,
+              "resSeqEnd": 94,
+              "resName": "HIS"
+            },
+            {
+              "role": "catalytic",
+              "label": "His96",
+              "chainId": null,
+              "resSeqStart": 96,
+              "resSeqEnd": 96,
+              "resName": "HIS"
+            },
+            {
+              "role": "catalytic",
+              "label": "His119",
+              "chainId": null,
+              "resSeqStart": 119,
+              "resSeqEnd": 119,
+              "resName": "HIS"
+            }
+          ],
+          "pocketRadiusAngstrom": 5.0,
+          "visibleContactKinds": [
+            "metal_coordination",
+            "hydrogen_bond"
+          ],
+          "showBackboneHbonds": false,
+          "slabHalfWidthAngstrom": null,
+          "qmZoomPreset": null,
+          "quiz": {
+            "prompt": "What is the primary chemical role of Zn2+ in carbonic anhydrase?",
+            "choices": [
+              "Redox electron carrier switching between Zn(0) and Zn(II).",
+              "Lewis acid that lowers the pKa of coordinated water to form a Zn-bound OH- nucleophile.",
+              "Covalent cofactor that forms a Schiff base with bicarbonate."
+            ],
+            "correctIndex": 1,
+            "explanation": "Zn2+ has a filled d10 shell (not redox-active); its dicationic charge acts as a strong Lewis acid to polarize H2O and stabilize OH-."
+          }
+        },
+        {
+          "stepIndex": 2,
+          "title": "His64 Proton Shuttle to Bulk Solvent",
+          "narration": "To regenerate the active Zn-OH- after bicarbonate leaves, a proton must exit rapidly. Flexible His64 swings between 'in' and 'out' rotamers to shuttle H+ to buffer.",
+          "ochemTakeaway": "Try dragging the pH slider between pH 5.5 and 8.0 to watch His64 shift protonation state.",
+          "structuralNote": "High-resolution crystal structures often reveal dual altloc conformations for His64.",
+          "mode": "inspect",
+          "colorLens": "charge_at_ph",
+          "ph": 7.0,
+          "focusSelectors": [
+            {
+              "role": "catalytic",
+              "label": "His64",
+              "chainId": null,
+              "resSeqStart": 64,
+              "resSeqEnd": 64,
+              "resName": "HIS"
+            },
+            {
+              "role": "metal",
+              "label": "Zn2+",
+              "chainId": null,
+              "resSeqStart": null,
+              "resSeqEnd": null,
+              "resName": "ZN"
+            }
+          ],
+          "pocketRadiusAngstrom": 6.0,
+          "visibleContactKinds": [
+            "hydrogen_bond",
+            "metal_coordination"
+          ],
+          "showBackboneHbonds": false,
+          "slabHalfWidthAngstrom": null,
+          "qmZoomPreset": null,
+          "quiz": null
+        }
+      ]
+    },
+    {
+      "id": "hemoglobin-cooperativity",
+      "title": "Hemoglobin: Heme Coordination & Allosteric Interfaces",
+      "subtitle": "Connecting Fe2+ porphyrin chemistry to quaternary cooperativity",
+      "pdbId": "1HHO",
+      "uniprotAccession": "P69905",
+      "difficulty": "biochem",
+      "audienceTags": [
+        "biochem",
+        "structural_bio",
+        "allostery",
+        "metalloproteins"
+      ],
+      "learningObjectives": [
+        "Inspect the \u03b1/\u03b2 subunit interface driving T-to-R allosteric transitions.",
+        "Distinguish proximal His87 coordination from distal His58 steric H-bonding.",
+        "Explain how steric crowding discriminates bent O2 from linear CO."
+      ],
+      "estimatedMinutes": 7,
+      "recommendedPh": 7.4,
+      "steps": [
+        {
+          "stepIndex": 0,
+          "title": "All-Alpha Globin Fold & Subunit Interface",
+          "narration": "Each hemoglobin subunit consists of eight \u03b1-helices (the globin fold) cradling a hydrophobic heme pocket. Cooperative oxygen binding arises from rigid-body sliding across the \u03b11\u03b22 subunit interface.",
+          "ochemTakeaway": "Hydrophobic packing buries the porphyrin macrocycle to prevent irreversible Fe2+ -> Fe3+ oxidation.",
+          "structuralNote": "Toggle chain coloring to inspect inter-subunit salt bridges and H-bonds at the \u03b1/\u03b2 interface.",
+          "mode": "inspect",
+          "colorLens": "chain",
+          "ph": 7.4,
+          "focusSelectors": [],
+          "pocketRadiusAngstrom": null,
+          "visibleContactKinds": [
+            "salt_bridge",
+            "hydrogen_bond"
+          ],
+          "showBackboneHbonds": false,
+          "slabHalfWidthAngstrom": null,
+          "qmZoomPreset": null,
+          "quiz": null
+        },
+        {
+          "stepIndex": 1,
+          "title": "Heme Protoporphyrin IX & Proximal His87",
+          "narration": "Proximal His87 coordinates the heme iron from below. Upon O2 binding, Fe2+ transitions from high-spin to smaller low-spin and snaps into the porphyrin plane, pulling His87 and the F-helix ~0.4 \u00c5 to trigger the T -> R quaternary shift.",
+          "ochemTakeaway": "d-orbital spin pairing shrinks the ionic radius of Fe2+, converting electronic structure into mechanical force.",
+          "structuralNote": "The heme propionate chains point outward toward solvent, forming salt bridges with surface Arg/His residues.",
+          "mode": "learn",
+          "colorLens": "sidechain_chemistry",
+          "ph": 7.4,
+          "focusSelectors": [
+            {
+              "role": "ligand",
+              "label": "Heme",
+              "chainId": null,
+              "resSeqStart": null,
+              "resSeqEnd": null,
+              "resName": "HEM"
+            },
+            {
+              "role": "catalytic",
+              "label": "Proximal His87",
+              "chainId": "A",
+              "resSeqStart": 87,
+              "resSeqEnd": 87,
+              "resName": "HIS"
+            }
+          ],
+          "pocketRadiusAngstrom": 5.0,
+          "visibleContactKinds": [
+            "metal_coordination",
+            "hydrophobic",
+            "salt_bridge"
+          ],
+          "showBackboneHbonds": false,
+          "slabHalfWidthAngstrom": null,
+          "qmZoomPreset": null,
+          "quiz": null
+        },
+        {
+          "stepIndex": 2,
+          "title": "Distal His58: Bent O2 vs. Linear CO Selectivity",
+          "narration": "On the opposite face of heme, distal His58 does not coordinate Fe2+. Instead, it forms a stabilizing H-bond with bent Fe-O-O (~115\u00b0) while sterically hindering carbon monoxide's preferred linear Fe-C\u2261O (180\u00b0) geometry.",
+          "ochemTakeaway": "H-bond geometry + steric hindrance reduces CO affinity ~100-fold compared to free heme.",
+          "structuralNote": "Inspect the distance between His58 NE2 and bound dioxygen.",
+          "mode": "learn",
+          "colorLens": "sidechain_chemistry",
+          "ph": 7.4,
+          "focusSelectors": [
+            {
+              "role": "ligand",
+              "label": "Heme",
+              "chainId": null,
+              "resSeqStart": null,
+              "resSeqEnd": null,
+              "resName": "HEM"
+            },
+            {
+              "role": "catalytic",
+              "label": "Distal His58",
+              "chainId": "A",
+              "resSeqStart": 58,
+              "resSeqEnd": 58,
+              "resName": "HIS"
+            }
+          ],
+          "pocketRadiusAngstrom": 4.5,
+          "visibleContactKinds": [
+            "hydrogen_bond",
+            "metal_coordination"
+          ],
+          "showBackboneHbonds": false,
+          "slabHalfWidthAngstrom": null,
+          "qmZoomPreset": null,
+          "quiz": {
+            "prompt": "How does distal His58 protect hemoglobin from fatal CO binding?",
+            "choices": [
+              "It covalently oxidizes CO to CO2.",
+              "It H-bonds favorably to bent O2 while sterically blocking linear Fe-C\u2261O geometry.",
+              "It prevents Fe2+ from binding the porphyrin nitrogen atoms."
+            ],
+            "correctIndex": 1,
+            "explanation": "Free heme binds CO ~20,000x tighter than O2; distal His58 both clashes with linear CO and donates a selective H-bond to bent O2."
+          }
+        }
+      ]
+    },
+    {
+      "id": "abl-kinase-imatinib",
+      "title": "BCR-ABL Kinase & Imatinib: Rational Drug Design & Resistance",
+      "subtitle": "Non-covalent drug recognition, QM Zoom ESP, and the T315I gatekeeper mutation",
+      "pdbId": "1IEP",
+      "uniprotAccession": "P00519",
+      "difficulty": "structural_bio",
+      "audienceTags": [
+        "ochem",
+        "drug_discovery",
+        "structural_bio",
+        "mutations"
+      ],
+      "learningObjectives": [
+        "Map the hinge H-bonds, aromatic stacking, and hydrophobic pocket contacts of imatinib.",
+        "Use QM Zoom to inspect imatinib's bound-pose electrostatic complementarity.",
+        "Explain T315I drug resistance through H-bond loss and steric clash preview."
+      ],
+      "estimatedMinutes": 9,
+      "recommendedPh": 7.4,
+      "steps": [
+        {
+          "stepIndex": 0,
+          "title": "Kinase Bilobal Architecture & Imatinib Binding Cleft",
+          "narration": "Imatinib (Gleevec) revolutionized targeted cancer therapy by locking the ABL tyrosine kinase in its inactive 'DFG-out' conformation, occupying both the ATP site and an adjacent hydrophobic allosteric pocket.",
+          "ochemTakeaway": "Conformational selectivity lets a drug discriminate closely related enzyme active sites.",
+          "structuralNote": "The N-lobe is beta-sheet rich (containing the P-loop) while the C-lobe is predominantly alpha-helical.",
+          "mode": "inspect",
+          "colorLens": "secondary_structure",
+          "ph": 7.4,
+          "focusSelectors": [
+            {
+              "role": "ligand",
+              "label": "Imatinib",
+              "chainId": null,
+              "resSeqStart": null,
+              "resSeqEnd": null,
+              "resName": "STI"
+            }
+          ],
+          "pocketRadiusAngstrom": 5.5,
+          "visibleContactKinds": [
+            "hydrogen_bond",
+            "pi_stacking",
+            "hydrophobic"
+          ],
+          "showBackboneHbonds": false,
+          "slabHalfWidthAngstrom": null,
+          "qmZoomPreset": null,
+          "quiz": null
+        },
+        {
+          "stepIndex": 1,
+          "title": "Hinge H-Bonds, \u03c0-Stacking & QM Zoom on Imatinib",
+          "narration": "Imatinib anchors via key H-bonds to the kinase hinge (Met318), gatekeeper Thr315, and Asp381/Glu286, complemented by aromatic \u03c0-stacking and hydrophobic packing. Launch QM Zoom to inspect the drug's xTB electrostatic potential in place.",
+          "ochemTakeaway": "Amide/pyridine H-bond donor-acceptor motifs align directly with complementary pocket electrostatics.",
+          "structuralNote": "Multiple distributed weak non-covalent interactions sum to nanomolar binding affinity.",
+          "mode": "learn",
+          "colorLens": "sidechain_chemistry",
+          "ph": 7.4,
+          "focusSelectors": [
+            {
+              "role": "ligand",
+              "label": "Imatinib",
+              "chainId": null,
+              "resSeqStart": null,
+              "resSeqEnd": null,
+              "resName": "STI"
+            },
+            {
+              "role": "pocket",
+              "label": "Met318",
+              "chainId": null,
+              "resSeqStart": 318,
+              "resSeqEnd": 318,
+              "resName": "MET"
+            },
+            {
+              "role": "pocket",
+              "label": "Glu286",
+              "chainId": null,
+              "resSeqStart": 286,
+              "resSeqEnd": 286,
+              "resName": "GLU"
+            },
+            {
+              "role": "pocket",
+              "label": "Asp381",
+              "chainId": null,
+              "resSeqStart": 381,
+              "resSeqEnd": 381,
+              "resName": "ASP"
+            }
+          ],
+          "pocketRadiusAngstrom": 5.0,
+          "visibleContactKinds": [
+            "hydrogen_bond",
+            "pi_stacking",
+            "salt_bridge",
+            "hydrophobic"
+          ],
+          "showBackboneHbonds": false,
+          "slabHalfWidthAngstrom": null,
+          "qmZoomPreset": {
+            "targetKind": "electrostatics",
+            "residueScope": "sidechain_cap",
+            "selectors": [
+              {
+                "role": "ligand",
+                "label": "Imatinib",
+                "chainId": null,
+                "resSeqStart": null,
+                "resSeqEnd": null,
+                "resName": "STI"
+              }
+            ],
+            "caption": "Compute xTB-GFN2 ESP surface directly on bound imatinib inside the ABL pocket."
+          },
+          "quiz": null
+        },
+        {
+          "stepIndex": 2,
+          "title": "The Clinical Gatekeeper Resistance Mutation (Thr315 -> Ile)",
+          "narration": "Patients frequently relapse via a single point mutation: Thr315Ile. Swapping threonine for bulky, nonpolar isoleucine simultaneously deletes a crucial H-bond to imatinib AND creates a severe van der Waals steric clash.",
+          "ochemTakeaway": "Replacing a polar secondary alcohol (-CH(OH)CH3) with a branched sec-butyl group breaks both H-bonding and steric fit.",
+          "structuralNote": "Open Point Mutation Preview on Thr315 -> ILE to inspect the exact vdW overlap clashes.",
+          "mode": "inspect",
+          "colorLens": "sidechain_chemistry",
+          "ph": 7.4,
+          "focusSelectors": [
+            {
+              "role": "mutation",
+              "label": "Thr315 (Gatekeeper)",
+              "chainId": null,
+              "resSeqStart": 315,
+              "resSeqEnd": 315,
+              "resName": "THR"
+            },
+            {
+              "role": "ligand",
+              "label": "Imatinib",
+              "chainId": null,
+              "resSeqStart": null,
+              "resSeqEnd": null,
+              "resName": "STI"
+            }
+          ],
+          "pocketRadiusAngstrom": 4.5,
+          "visibleContactKinds": [
+            "hydrogen_bond",
+            "hydrophobic"
+          ],
+          "showBackboneHbonds": false,
+          "slabHalfWidthAngstrom": null,
+          "qmZoomPreset": null,
+          "quiz": null
+        }
+      ]
+    },
+    {
+      "id": "ubiquitin-folding-lab",
+      "title": "Ubiquitin: Protein Folding, H-Bond Ladders & Hydrophobic Core",
+      "subtitle": "Visualizing why alpha-helices, beta-sheets, and globular cores self-assemble",
+      "pdbId": "1UBQ",
+      "uniprotAccession": "P0CG48",
+      "difficulty": "intro_ochem",
+      "audienceTags": [
+        "ochem",
+        "biochem",
+        "folding",
+        "secondary_structure"
+      ],
+      "learningObjectives": [
+        "Visualize the i -> i+4 backbone H-bond ladder stabilizing an alpha-helix.",
+        "Compare parallel and antiparallel beta-sheet H-bond geometries.",
+        "Slice through the protein core to see the hydrophobic effect in 3D."
+      ],
+      "estimatedMinutes": 6,
+      "recommendedPh": 7.4,
+      "steps": [
+        {
+          "stepIndex": 0,
+          "title": "The Alpha-Helix i -> i+4 Backbone H-Bond Ladder",
+          "narration": "In ubiquitin's main alpha-helix (residues 23-34), every backbone carbonyl C=O at position i forms a near-linear H-bond with the backbone amide N-H four residues ahead (i+4), aligning peptide dipoles along the helix axis.",
+          "ochemTakeaway": "Amide resonance enforces planar peptide bonds (\u03c9 \u2248 180\u00b0), leaving \u03c6 and \u03c8 as the folding degrees of freedom.",
+          "structuralNote": "All sidechains project radially outward from the helix barrel, avoiding steric clash with the backbone.",
+          "mode": "learn",
+          "colorLens": "secondary_structure",
+          "ph": 7.4,
+          "focusSelectors": [
+            {
+              "role": "backbone",
+              "label": "Alpha-helix (23-34)",
+              "chainId": null,
+              "resSeqStart": 23,
+              "resSeqEnd": 34,
+              "resName": null
+            }
+          ],
+          "pocketRadiusAngstrom": null,
+          "visibleContactKinds": [
+            "hydrogen_bond"
+          ],
+          "showBackboneHbonds": true,
+          "slabHalfWidthAngstrom": null,
+          "qmZoomPreset": null,
+          "quiz": null
+        },
+        {
+          "stepIndex": 1,
+          "title": "Mixed Parallel & Antiparallel Beta-Sheet",
+          "narration": "Ubiquitin's 5-stranded beta-sheet contains both antiparallel pairs (straight, alternating close/wide H-bond rings) and parallel pairs (slanted H-bonds).",
+          "ochemTakeaway": "Extended phi \u2248 -135\u00b0, psi \u2248 +135\u00b0 angles expose backbone H-bond donors/acceptors laterally to partner strands.",
+          "structuralNote": "Notice how the sheet carries a subtle right-handed twist across the strands.",
+          "mode": "learn",
+          "colorLens": "secondary_structure",
+          "ph": 7.4,
+          "focusSelectors": [
+            {
+              "role": "backbone",
+              "label": "Beta-strands 1-2",
+              "chainId": null,
+              "resSeqStart": 1,
+              "resSeqEnd": 17,
+              "resName": null
+            }
+          ],
+          "pocketRadiusAngstrom": null,
+          "visibleContactKinds": [
+            "hydrogen_bond"
+          ],
+          "showBackboneHbonds": true,
+          "slabHalfWidthAngstrom": null,
+          "qmZoomPreset": null,
+          "quiz": null
+        },
+        {
+          "stepIndex": 2,
+          "title": "Slice Through the Hydrophobic Core",
+          "narration": "Turning on hydrophobicity coloring and slicing through the middle reveals the primary thermodynamic driver of folding: aliphatic/aromatic sidechains (Leu, Ile, Val, Phe) pack tightly inside while charged Lys/Arg/Glu/Asp coat the water-exposed shell.",
+          "ochemTakeaway": "Burying nonpolar sidechains releases ordered clathrate water cages, producing a large favorable +\u0394S_solvent.",
+          "structuralNote": "Inspect the buried hydrophobic cluster around Ile3, Val17, Ile23, Leu43, and Leu67.",
+          "mode": "learn",
+          "colorLens": "hydrophobicity",
+          "ph": 7.4,
+          "focusSelectors": [],
+          "pocketRadiusAngstrom": null,
+          "visibleContactKinds": [
+            "hydrophobic",
+            "salt_bridge"
+          ],
+          "showBackboneHbonds": false,
+          "slabHalfWidthAngstrom": 6.5,
+          "qmZoomPreset": null,
+          "quiz": {
+            "prompt": "What is the dominant thermodynamic driving force burying nonpolar sidechains inside globular proteins?",
+            "choices": [
+              "Strong covalent carbon-carbon bonds forming between adjacent leucine sidechains.",
+              "Favorable entropy increase of surrounding water molecules released from ordered hydration shells.",
+              "Repulsion between backbone carbonyl oxygens and water."
+            ],
+            "correctIndex": 1,
+            "explanation": "The hydrophobic effect is primarily entropically driven at room temperature: minimizing nonpolar solvent-accessible area frees ordered water molecules."
+          }
+        }
+      ]
+    }
+  ]
+}

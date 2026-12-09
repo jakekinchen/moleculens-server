@@ -13,8 +13,22 @@ func TestPostgresWorkerClassesPreserveReadinessAndClaimOwnership(t *testing.T) {
 	s := testStore(t)
 	ctx := context.Background()
 	all, _ := json.Marshal(contract.Versions)
-	long := map[string]string{"orbital": contract.Versions["orbital"], "electrostatics": contract.Versions["electrostatics"]}
-	short := map[string]string{"conformer": contract.Versions["conformer"], "nomenclature": contract.Versions["nomenclature"]}
+	long := map[string]string{
+		"orbital":                contract.Versions["orbital"],
+		"electrostatics":         contract.Versions["electrostatics"],
+		"protein_pockets":        contract.Versions["protein_pockets"],
+		"protein_electrostatics": contract.Versions["protein_electrostatics"],
+	}
+	short := map[string]string{
+		"conformer":               contract.Versions["conformer"],
+		"nomenclature":            contract.Versions["nomenclature"],
+		"protein_analyze":         contract.Versions["protein_analyze"],
+		"protein_qm_zoom_extract": contract.Versions["protein_qm_zoom_extract"],
+		"protein_align":           contract.Versions["protein_align"],
+		"protein_mutate_preview":  contract.Versions["protein_mutate_preview"],
+		"protein_ribbon":          contract.Versions["protein_ribbon"],
+		"protein_story_resolve":   contract.Versions["protein_story_resolve"],
+	}
 	heartbeat := func(id string, selected map[string]string, extra map[string]string) {
 		t.Helper()
 		versions, _ := json.Marshal(selected)
@@ -48,7 +62,7 @@ func TestPostgresWorkerClassesPreserveReadinessAndClaimOwnership(t *testing.T) {
 	}
 	heartbeat("short", short, shortCaps)
 
-	for _, kind := range []string{"orbital", "nomenclature"} {
+	for _, kind := range []string{"orbital", "nomenclature", "protein_analyze", "protein_pockets"} {
 		request, _ := json.Marshal(map[string]string{"compatibility": contract.Versions[kind]})
 		if _, _, err := s.Admit(ctx, kind, kind, request, 10); err != nil {
 			t.Fatal(err)
@@ -58,6 +72,10 @@ func TestPostgresWorkerClassesPreserveReadinessAndClaimOwnership(t *testing.T) {
 	job, err := s.ClaimCompatible(ctx, "short", time.Minute, versions)
 	if err != nil || job.Kind != "nomenclature" {
 		t.Fatalf("short worker consumed long work or missed naming: %v %v", job, err)
+	}
+	job, err = s.ClaimCompatible(ctx, "short", time.Minute, versions)
+	if err != nil || job == nil || job.Kind != "protein_analyze" {
+		t.Fatalf("short worker missed protein analysis: %v %v", job, err)
 	}
 	if _, err := s.Pool.Exec(ctx, `UPDATE moleculens_v2.workers SET heartbeat=now()-interval '31 seconds' WHERE id='short'`); err != nil {
 		t.Fatal(err)

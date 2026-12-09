@@ -87,6 +87,26 @@ func normalizeRoute(path string) string {
 		return path
 	case path == "/v1/nomenclature/explain":
 		return path
+	case strings.HasPrefix(path, "/v1/proteins/"):
+		switch path {
+		case "/v1/proteins/analyze",
+			"/v1/proteins/qm-zoom/extract",
+			"/v1/proteins/qm-zoom/compute",
+			"/v1/proteins/pockets/detect",
+			"/v1/proteins/electrostatics/compute",
+			"/v1/proteins/align",
+			"/v1/proteins/mutate-preview",
+			"/v1/proteins/ribbon/compute",
+			"/v1/proteins/stories",
+			"/v1/proteins/stories/resolve":
+			return path
+		}
+		if strings.HasPrefix(path, "/v1/proteins/annotations/") {
+			return "/v1/proteins/annotations/{id}"
+		}
+		if strings.HasPrefix(path, "/v1/proteins/stories/") {
+			return "/v1/proteins/stories/{id}"
+		}
 	case strings.HasPrefix(path, "/v1/"):
 		parts := strings.Split(strings.TrimPrefix(path, "/v1/"), "/")
 		if len(parts) >= 2 {

@@ -91,7 +91,7 @@ func run() error {
 	evictMinAge := fs.Duration("evict-min-age", 7*24*time.Hour, "minimum untouched age before a completed artifact is eligible for LRU eviction")
 	quiesced := fs.Bool("quiesced", false, "serve existing jobs but refuse new admissions")
 	kinds := fs.String("kinds", "", "worker operation kinds, comma-separated; empty serves all")
-	warm := fs.Bool("warm", false, "keep a bounded persistent Python adapter for conformer/nomenclature workers")
+	warm := fs.Bool("warm", false, "keep a bounded persistent Python adapter for warm-compatible short/protein workers")
 	psi4Threads := fs.Int("psi4-threads", envInt("PSI4_NUM_THREADS", 1), "Psi4/OpenMP/OpenBLAS thread count (1..32)")
 	psi4MemoryMB := fs.Int("psi4-memory-mb", envInt("PSI4_MEMORY_MB", 1024), "Psi4 memory limit in MB (256..65536)")
 	dbMaxConns := fs.Int("db-max-conns", envInt("DB_MAX_CONNS", defaultDBMaxConns(mode)), "maximum PostgreSQL pool connections (2..64)")
