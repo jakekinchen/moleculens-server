@@ -69,6 +69,16 @@ func (r Runner) timeoutFor(kind string) time.Duration {
 			return r.Timeout
 		}
 		return 15 * time.Minute
+	case "protein_pockets", "protein_electrostatics":
+		if r.Timeout > 0 && r.Timeout < 60*time.Second {
+			return r.Timeout
+		}
+		return 60 * time.Second
+	case "protein_analyze", "protein_qm_zoom_extract", "protein_align", "protein_mutate_preview", "protein_ribbon", "protein_story_resolve":
+		if r.Timeout > 0 && r.Timeout < 20*time.Second {
+			return r.Timeout
+		}
+		return 20 * time.Second
 	default:
 		if r.Timeout > 0 {
 			return r.Timeout

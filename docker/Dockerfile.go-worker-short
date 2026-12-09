@@ -4,4 +4,4 @@ COPY build/moleculens-linux /usr/local/bin/moleculens
 ENV GOMEMLIMIT=128MiB ENGINE_PYTHON=/usr/local/bin/python ENGINE_PYTHONPATH=/app/src
 USER 65532:65532
 ENTRYPOINT ["/usr/local/bin/moleculens"]
-CMD ["worker", "--kinds", "conformer,nomenclature", "--warm", "--artifacts", "/var/go-artifacts"]
+CMD ["worker", "--kinds", "conformer,nomenclature,protein_analyze,protein_qm_zoom_extract,protein_align,protein_mutate_preview,protein_ribbon,protein_story_resolve", "--warm", "--artifacts", "/var/go-artifacts"]

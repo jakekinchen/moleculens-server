@@ -13,6 +13,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/jakekinchen/moleculens-server/internal/contract"
 )
 
 const warmMaxJobs = 200
@@ -67,14 +69,14 @@ type warmSession struct {
 
 func validateWarmKinds(kinds []string) error {
 	if len(kinds) == 0 {
-		return errors.New("warm worker mode requires explicit --kinds limited to conformer,nomenclature")
+		return errors.New("warm worker mode requires explicit --kinds limited to warm-compatible kinds")
 	}
 	selected, err := workerVersions(kinds)
 	if err != nil {
 		return err
 	}
 	for kind := range selected {
-		if kind != "conformer" && kind != "nomenclature" {
+		if !contract.IsWarmKind(kind) {
 			return fmt.Errorf("warm worker mode does not allow kind %q", kind)
 		}
 	}

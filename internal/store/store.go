@@ -152,8 +152,28 @@ func (s *Store) Migrate(ctx context.Context) error {
 	return tx.Commit(ctx)
 }
 func (s *Store) Check(ctx context.Context) error {
-	_, err := s.Pool.Exec(ctx, `SELECT token FROM moleculens_v2.jobs LIMIT 0`)
-	return err
+	if _, err := s.Pool.Exec(ctx, `SELECT token FROM moleculens_v2.jobs LIMIT 0`); err != nil {
+		return err
+	}
+	entries, err := migrations.ReadDir("migrations")
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		data, err := migrations.ReadFile("migrations/" + name)
+		if err != nil {
+			return err
+		}
+		var applied string
+		if err := s.Pool.QueryRow(ctx, `SELECT sha256 FROM public.moleculens_migrations WHERE name=$1`, name).Scan(&applied); err != nil {
+			return fmt.Errorf("verify migration %s: %w", name, err)
+		}
+		if applied != fmt.Sprintf("%x", sha256.Sum256(data)) {
+			return fmt.Errorf("migration %s checksum changed", name)
+		}
+	}
+	return nil
 }
 func (s *Store) Get(ctx context.Context, id, kind string) (*Job, error) {
 	return scan(s.Pool.QueryRow(ctx, `SELECT `+columns+` FROM moleculens_v2.jobs WHERE id=$1 AND kind=$2`, id, kind))

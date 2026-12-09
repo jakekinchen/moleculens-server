@@ -534,6 +534,9 @@ func ValidatePayload(r *contract.Request, data []byte) error {
 			return errors.New("missing naming trace")
 		}
 	default:
+		if contract.IsProteinKind(r.Kind) {
+			return validateProteinPayload(r, data)
+		}
 		return errors.New("unknown result kind")
 	}
 	return nil

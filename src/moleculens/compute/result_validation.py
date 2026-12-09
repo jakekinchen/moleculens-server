@@ -13,7 +13,11 @@ from moleculens.compute.sdf_parser import parse_sdf
 MAX_RESULT = 32 * 1024 * 1024
 
 
-def validate_mesh(mesh: dict, potential: bool = False) -> None:
+def validate_mesh(
+    mesh: dict,
+    potential: bool = False,
+    vertex_residue_indices: bool = False,
+) -> None:
     n, t = mesh["vertexCount"], mesh["triangleCount"]
     if (
         not isinstance(n, int)
@@ -25,6 +29,8 @@ def validate_mesh(mesh: dict, potential: bool = False) -> None:
     counts = {"vertices": n * 3, "normals": n * 3, "indices": t * 3}
     if potential:
         counts["potential"] = n
+    if vertex_residue_indices:
+        counts["vertexResidueIndices"] = n
     for name, count in counts.items():
         encoded = mesh[name]
         if not isinstance(encoded, str) or len(encoded) > MAX_RESULT:
@@ -34,11 +40,12 @@ def validate_mesh(mesh: dict, potential: bool = False) -> None:
             raw = stream.read(count * 4 + 1)
         if len(raw) != count * 4:
             raise ValueError("Mesh buffer length disagrees with counts")
-        values = np.frombuffer(raw, dtype="<u4" if name == "indices" else "<f4")
+        is_uint = name in ("indices", "vertexResidueIndices")
+        values = np.frombuffer(raw, dtype="<u4" if is_uint else "<f4")
         if name == "indices":
             if np.any(values >= n):
                 raise ValueError("Mesh index out of range")
-        elif not np.isfinite(values).all():
+        elif not is_uint and not np.isfinite(values).all():
             raise ValueError("Non-finite mesh value")
 
 
