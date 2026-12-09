@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -300,14 +301,24 @@ func TestProteinAnnotationsProxyOfflineAndCaching(t *testing.T) {
 					"chem_comp": {"formula": "O4 S -2"}
 				}`), nil
 			case "https://rest.uniprot.org/uniprotkb/P00766.json":
-				return jsonHTTPResp(200, `{
+				var body bytes.Buffer
+				zipped := gzip.NewWriter(&body)
+				if _, err := io.WriteString(zipped, `{
 					"genes": [{"geneName": {"value": "CTRA"}}],
 					"sequence": {"length": 245},
 					"features": [
 						{"type": "Active site", "description": "Charge relay system", "location": {"start": {"value": 57}, "end": {"value": 57}}},
 						{"type": "Natural variant", "description": "in disease syndrome", "location": {"start": {"value": 195}, "end": {"value": 195}}, "alternativeSequence": {"originalSequence": "S", "alternativeSequences": ["A"]}}
 					]
-				}`), nil
+				}`); err != nil {
+					t.Fatal(err)
+				}
+				if err := zipped.Close(); err != nil {
+					t.Fatal(err)
+				}
+				res := jsonHTTPResp(200, "")
+				res.Body = io.NopCloser(&body)
+				return res, nil
 			case "https://alphafold.ebi.ac.uk/api/prediction/P00766":
 				return jsonHTTPResp(200, `[{"cifUrl":"https://alphafold.ebi.ac.uk/files/AF-P00766-F1-model_v4.cif","paeDocUrl":"https://alphafold.ebi.ac.uk/files/AF-P00766-F1-predicted_aligned_error_v4.json","globalMetricValue":94.12}]`), nil
 			default:
