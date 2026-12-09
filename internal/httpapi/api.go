@@ -28,6 +28,7 @@ import (
 const (
 	defaultMaxConcurrentRequests = 64
 	defaultMaxConcurrentReads    = 4
+	maxConcurrentProteinPosts    = 2
 )
 
 var errReadCapacity = errors.New("result read capacity reached")
@@ -65,6 +66,7 @@ type API struct {
 
 	initOnce         sync.Once
 	reqSlots         chan struct{}
+	proteinPostSlots chan struct{}
 	readSlots        chan struct{}
 	touchSlots       chan struct{}
 	submitLimiter    *ipRateLimiter
@@ -124,6 +126,7 @@ func (a *API) init() {
 			readLimit = defaultMaxConcurrentReads
 		}
 		a.reqSlots = make(chan struct{}, reqLimit)
+		a.proteinPostSlots = make(chan struct{}, maxConcurrentProteinPosts)
 		a.readSlots = make(chan struct{}, readLimit)
 		a.touchSlots = make(chan struct{}, 16)
 		a.submitLimiter = newIPRateLimiter(a.SubmitRatePerMin, a.SubmitBurst)
@@ -344,6 +347,19 @@ func (a *API) Handler() http.Handler {
 			failure(w, 429, "busy", "HTTP capacity reached")
 			return
 		}
+		// Protein POSTs can hold substantially larger bodies and results than
+		// small-molecule requests. Bound their concurrency separately so
+		// other requests retain capacity.
+		if r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/v1/proteins/") {
+			select {
+			case a.proteinPostSlots <- struct{}{}:
+				defer func() { <-a.proteinPostSlots }()
+			default:
+				w.Header().Set("Retry-After", "2")
+				failure(w, http.StatusTooManyRequests, "protein_busy", "Protein request capacity reached; try again shortly")
+				return
+			}
+		}
 		apiMux.ServeHTTP(w, r)
 	})
 
@@ -416,7 +432,7 @@ func (a *API) submit(w http.ResponseWriter, r *http.Request, kind string) {
 		failure(w, 503, "storage_unavailable", "Artifact storage unavailable")
 		return
 	}
-	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodyBytesForKind(kind)))
+	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxSubmitBodyBytes))
 	if err != nil {
 		if r.Context().Err() != nil {
 			return

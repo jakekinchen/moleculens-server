@@ -17,22 +17,7 @@ import (
 	"github.com/jakekinchen/moleculens-server/internal/store"
 )
 
-const (
-	maxSmallMolBodyBytes     int64 = 4_000_000
-	maxProteinBodyBytes      int64 = 26_000_000
-	maxProteinAlignBodyBytes int64 = 52_000_000
-)
-
-func maxBodyBytesForKind(kind string) int64 {
-	switch {
-	case kind == "protein_align":
-		return maxProteinAlignBodyBytes
-	case contract.IsProteinKind(kind):
-		return maxProteinBodyBytes
-	default:
-		return maxSmallMolBodyBytes
-	}
-}
+const maxSubmitBodyBytes int64 = 4_000_000
 
 func (a *API) syncWaitDuration(kind string, requestedWaitMS int) time.Duration {
 	if kind == "nomenclature" {
@@ -259,7 +244,7 @@ func (a *API) qmZoomCompute(w http.ResponseWriter, r *http.Request) {
 		failure(w, http.StatusServiceUnavailable, "storage_unavailable", "Artifact storage unavailable")
 		return
 	}
-	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxProteinBodyBytes))
+	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxSubmitBodyBytes))
 	if err != nil {
 		if r.Context().Err() != nil {
 			return

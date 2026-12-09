@@ -138,3 +138,20 @@ func TestTouchAccessAndColdAvailableJobs(t *testing.T) {
 		t.Fatalf("expected only %s to be cold, got %+v", j1.ID, cold)
 	}
 }
+
+func TestCheckRequiresProteinMigration(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	if _, err := s.Pool.Exec(ctx, `DELETE FROM public.moleculens_migrations WHERE name='004_protein_job_kinds.sql'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Check(ctx); err == nil {
+		t.Fatal("startup accepted a database without the protein job migration")
+	}
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Check(ctx); err != nil {
+		t.Fatal(err)
+	}
+}

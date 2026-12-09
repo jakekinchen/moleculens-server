@@ -137,9 +137,9 @@ func TestProteinBodyLimitsPreserveSmallMolecule4MBBound(t *testing.T) {
 	}
 
 	// 26 MB + 1 byte on protein_analyze MUST trigger 413.
-	over26MB := bytes.Repeat([]byte("a"), int(maxProteinBodyBytes)+1)
+	oversizedBody := bytes.Repeat([]byte("a"), int(maxSubmitBodyBytes)+1)
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/proteins/analyze", bytes.NewReader(over26MB)))
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/proteins/analyze", bytes.NewReader(oversizedBody)))
 	if rec.Code != 413 {
 		t.Fatalf(">26MB protein body expected 413, got %d", rec.Code)
 	}
