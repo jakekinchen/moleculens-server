@@ -123,25 +123,29 @@ func TestProteinRoutesCachedFastPathErrorsAndTimeout(t *testing.T) {
 	}
 }
 
-func TestProteinBodyLimitsPreserveSmallMolecule4MBBound(t *testing.T) {
+func TestProteinAndSmallMoleculeBodyLimits(t *testing.T) {
 	a := &API{Store: &fakeStore{}, Root: t.TempDir(), LegacyRoot: t.TempDir(), Capacity: 10}
 	h := a.Handler()
-
-	// 5 MB body on protein_analyze should NOT trigger 413 (it passes size check into JSON/validation -> 422).
-	fiveMB := bytes.Repeat([]byte(" "), 5_000_000)
-	fiveMB = append(fiveMB, []byte(`{}`)...)
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/proteins/analyze", bytes.NewReader(fiveMB)))
-	if rec.Code != 422 {
-		t.Fatalf("5MB protein body expected 422 (past body-size check), got %d", rec.Code)
+	body := bytes.Repeat([]byte(" "), int(maxSubmitBodyBytes)+1)
+	for _, path := range []string{"/v1/proteins/analyze", "/v1/proteins/align", "/v1/proteins/qm-zoom/compute", "/v1/orbitals/compute"} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest("POST", path, bytes.NewReader(body)))
+		if rec.Code != http.StatusRequestEntityTooLarge {
+			t.Errorf("%s: oversized body returned %d, expected 413", path, rec.Code)
+		}
 	}
-
-	// 26 MB + 1 byte on protein_analyze MUST trigger 413.
-	oversizedBody := bytes.Repeat([]byte("a"), int(maxSubmitBodyBytes)+1)
+	for len(a.proteinPostSlots) < cap(a.proteinPostSlots) {
+		a.proteinPostSlots <- struct{}{}
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/proteins/analyze", nil))
+	if rec.Code != http.StatusTooManyRequests || rec.Header().Get("Retry-After") == "" {
+		t.Fatalf("protein slots saturated: expected a retryable 429, got %d", rec.Code)
+	}
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/proteins/analyze", bytes.NewReader(oversizedBody)))
-	if rec.Code != 413 {
-		t.Fatalf(">26MB protein body expected 413, got %d", rec.Code)
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/orbitals/compute", bytes.NewReader(body)))
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("protein slots interfered with small-molecule requests: %d", rec.Code)
 	}
 }
 
@@ -347,10 +351,10 @@ func TestProteinAnnotationsProxyOfflineAndCaching(t *testing.T) {
 		t.Fatalf("annotation cache miss: %d cached=%v calls=%d", code, resp["cached"], upstreamCalls.Load())
 	}
 
-	// ?refresh=true bypasses cache.
+	// Public callers cannot bypass the annotation cache.
 	code, resp = httpCall(t, h, "GET", "/v1/proteins/annotations/4CHA?refresh=true", nil)
-	if code != 200 || resp["cached"] != false || upstreamCalls.Load() != 10 {
-		t.Fatalf("annotation refresh did not bypass cache: %d cached=%v calls=%d", code, resp["cached"], upstreamCalls.Load())
+	if code != 200 || resp["cached"] != true || upstreamCalls.Load() != 5 {
+		t.Fatalf("annotation refresh bypassed cache: %d cached=%v calls=%d", code, resp["cached"], upstreamCalls.Load())
 	}
 }
 

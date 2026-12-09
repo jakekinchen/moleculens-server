@@ -350,19 +350,16 @@ func (a *API) getProteinAnnotations(w http.ResponseWriter, r *http.Request) {
 		failure(w, http.StatusUnprocessableEntity, "invalid_identifier", err.Error())
 		return
 	}
-	refreshRaw := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("refresh")))
-	refresh := refreshRaw == "true" || refreshRaw == "1" || refreshRaw == "yes"
-
 	sum := sha256.Sum256([]byte(fmt.Sprintf("ann:v1:%s:%s", kind, normID)))
 	cacheKey := hex.EncodeToString(sum[:])[:24]
 	now := time.Now()
 
-	if !refresh {
-		if hit, ok := a.annCache.get(cacheKey, now); ok {
-			write(w, http.StatusOK, hit)
-			return
-		}
+	if hit, ok := a.annCache.get(cacheKey, now); ok {
+		write(w, http.StatusOK, hit)
+		return
 	}
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
 
 	rcsbStatus := "skipped"
 	uniprotStatus := "skipped"
@@ -383,7 +380,7 @@ func (a *API) getProteinAnnotations(w http.ResponseWriter, r *http.Request) {
 	)
 
 	if pdbID != nil {
-		statusE, rawEntry := a.fetchAllowlistedJSON(r.Context(), "https://data.rcsb.org/rest/v1/core/entry/"+*pdbID)
+		statusE, rawEntry := a.fetchAllowlistedJSON(ctx, "https://data.rcsb.org/rest/v1/core/entry/"+*pdbID)
 		if entryData, ok := rawEntry.(map[string]any); statusE == http.StatusOK && ok {
 			rcsbStatus = "ok"
 			if st, ok := entryData["struct"].(map[string]any); ok {
@@ -409,7 +406,7 @@ func (a *API) getProteinAnnotations(w http.ResponseWriter, r *http.Request) {
 			container, _ := entryData["rcsb_entry_container_identifiers"].(map[string]any)
 			if polyIDs, ok := container["polymer_entity_ids"].([]any); ok && len(polyIDs) > 0 {
 				polyURL := fmt.Sprintf("https://data.rcsb.org/rest/v1/core/polymer_entity/%s/%v", *pdbID, polyIDs[0])
-				pStatus, pRaw := a.fetchAllowlistedJSON(r.Context(), polyURL)
+				pStatus, pRaw := a.fetchAllowlistedJSON(ctx, polyURL)
 				if polyData, ok := pRaw.(map[string]any); pStatus == http.StatusOK && ok {
 					if pIDs, ok := polyData["rcsb_polymer_entity_container_identifiers"].(map[string]any); ok {
 						if upIDs, ok := pIDs["uniprot_ids"].([]any); ok && len(upIDs) > 0 {
@@ -437,7 +434,7 @@ func (a *API) getProteinAnnotations(w http.ResponseWriter, r *http.Request) {
 				}
 				for _, npID := range npIDs[:limit] {
 					npURL := fmt.Sprintf("https://data.rcsb.org/rest/v1/core/nonpolymer_entity/%s/%v", *pdbID, npID)
-					npStatus, npRaw := a.fetchAllowlistedJSON(r.Context(), npURL)
+					npStatus, npRaw := a.fetchAllowlistedJSON(ctx, npURL)
 					npData, ok := npRaw.(map[string]any)
 					if npStatus != http.StatusOK || !ok {
 						continue
@@ -485,7 +482,7 @@ func (a *API) getProteinAnnotations(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if uniprotAcc != nil {
-		upStatus, upRaw := a.fetchAllowlistedJSON(r.Context(), "https://rest.uniprot.org/uniprotkb/"+*uniprotAcc+".json")
+		upStatus, upRaw := a.fetchAllowlistedJSON(ctx, "https://rest.uniprot.org/uniprotkb/"+*uniprotAcc+".json")
 		if upData, ok := upRaw.(map[string]any); upStatus == http.StatusOK && ok {
 			uniprotStatus = "ok"
 			if pdesc, ok := upData["proteinDescription"].(map[string]any); ok {
@@ -526,7 +523,7 @@ func (a *API) getProteinAnnotations(w http.ResponseWriter, r *http.Request) {
 			uniprotStatus = "error"
 		}
 
-		afCode, afRaw := a.fetchAllowlistedJSON(r.Context(), "https://alphafold.ebi.ac.uk/api/prediction/"+*uniprotAcc)
+		afCode, afRaw := a.fetchAllowlistedJSON(ctx, "https://alphafold.ebi.ac.uk/api/prediction/"+*uniprotAcc)
 		if afList, ok := afRaw.([]any); afCode == http.StatusOK && ok && len(afList) > 0 {
 			if entry, ok := afList[0].(map[string]any); ok {
 				afStatus = "ok"
