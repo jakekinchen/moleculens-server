@@ -1,6 +1,8 @@
 package httpapi
 
 import (
+	"bufio"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -203,7 +205,20 @@ func (a *API) fetchAllowlistedJSON(ctx context.Context, rawURL string) (int, any
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return resp.StatusCode, nil
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, annMaxHTTPBytes+1))
+	// UniProt can send gzip data without a Content-Encoding header.
+	// Bound both the transport bytes and the expanded JSON.
+	raw := bufio.NewReader(io.LimitReader(resp.Body, annMaxHTTPBytes+1))
+	var source io.Reader = raw
+	if prefix, _ := raw.Peek(2); len(prefix) == 2 && prefix[0] == 0x1f && prefix[1] == 0x8b {
+		zipped, err := gzip.NewReader(raw)
+		if err != nil {
+			slog.Warn("invalid upstream annotation gzip", "url", rawURL, "error", err)
+			return 599, nil
+		}
+		defer zipped.Close()
+		source = zipped
+	}
+	body, err := io.ReadAll(io.LimitReader(source, annMaxHTTPBytes+1))
 	if err != nil || len(body) > annMaxHTTPBytes {
 		slog.Warn("upstream annotation payload read failed or too large", "url", rawURL, "bytes", len(body), "error", err)
 		return 599, nil
